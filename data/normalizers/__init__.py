@@ -267,14 +267,23 @@ def _coerce_and_finalize_bars(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["suspend"] = df["suspend"].fillna(False).astype(bool)
 
-    if "adjfactor" not in df.columns:
+    has_raw_adjfactor = "adjfactor" in df.columns
+    if has_raw_adjfactor and not df.empty:
+        has_real_adjfactor = bool(
+            pd.to_numeric(df["adjfactor"], errors="coerce").notna().any()
+        )
+    else:
+        has_real_adjfactor = has_raw_adjfactor
+    if not has_raw_adjfactor:
         df["adjfactor"] = 1.0
 
     df["is_limit_up"] = False
     df["is_limit_down"] = False
     df["quality_flag"] = 0
 
-    return df.reindex(columns=UNIFIED_COLUMNS)
+    out = df.reindex(columns=UNIFIED_COLUMNS)
+    out.attrs["synthetic_adjfactor"] = not has_real_adjfactor
+    return out
 
 
 def _coerce_and_finalize_minute_bars(df: pd.DataFrame) -> pd.DataFrame:

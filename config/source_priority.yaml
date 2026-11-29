@@ -12,7 +12,7 @@
 
 # --- 1. 交易日历 (1) ---
 cn_calendar:
-  priority: [straightflush, qdc, amazingdata]  # TODO(TushareAdapter): 接入 trade_cal 后可追加 tushare 作校验源
+  priority: [straightflush, qdc, amazingdata, tushare]
 
 # --- 2. A 股基础信息与行情状态 (6) ---
 cn_stock_basic:
@@ -21,7 +21,7 @@ cn_stock_basic:
     old_code: amazingdata  # AmazingData get_bj_code_mapping 提供北交所平移旧代码
 
 cn_stock_bars_daily:
-  priority: [straightflush, qdc, amazingdata]  # TODO(TushareAdapter): stock 适配器已就绪（含 adj_factor/suspend_d）；因 should_cross_check 要求全部备源到达，暂不列入默认列表，可按需显式指定 --source tushare 校验
+  priority: [straightflush, qdc, amazingdata]  # TODO(TushareAdapter): stock 适配器已就绪（含 adj_factor/suspend_d）；因 should_cross_check 要求全部备源到达，暂不列入默认列表，可通过 cross_check --sources tushare 显式校验
   field_override:
     adjfactor: qdc          # QDC cn_adj_factor 覆盖全历史且无限频（Tushare adj_factor 限 1次/小时，仅适合作单日校验）
 
@@ -32,17 +32,20 @@ cn_stock_fundamental:
   priority: [qdc, tushare]  # QDC cn_valuation_1d 与 Tushare daily_basic 均提供完整无前视偏差日频历史估值（注意 Tushare total_mv/circ_mv 万元->元）
 
 cn_stock_daily_status:
-  priority: [qdc, amazingdata]
+  priority: [qdc, amazingdata, tushare]
 
 cn_stock_corporate_actions:
-  priority: [straightflush, qdc, amazingdata]
+  priority: [straightflush, qdc, amazingdata, tushare]
+  field_override:
+    announce_date: amazingdata  # SF 无历史公告/登记日，入库自动由 AD 补齐（缺失再回补 QDC/Tushare）
+    record_date: amazingdata
 
 # --- 3. 股票指数 / 行业 / 概念 (4) ---
 cn_stock_index_basic:
   priority: [straightflush, qdc, amazingdata]
 
 cn_stock_index_bars_daily:
-  priority: [straightflush, qdc, amazingdata]  # 注：实测 QDC 与 SF 在 399001/399006 同为全市场量额且 QDC 缺 .BJ 指数与盘后时效，暂维持 SF 主源；TODO(TushareAdapter): 接入 index_daily 后用于三源多数投票仲裁 AD 成份股口径差异
+  priority: [straightflush, qdc, amazingdata, tushare]  # 注：实测 QDC 与 SF 在 399001/399006 同为全市场量额且 QDC 缺 .BJ 指数与盘后时效，维持 SF 主源；接入 Tushare index_daily 作四源校验/补缺
 
 cn_stock_industry:
   priority: [straightflush, qdc, amazingdata]
@@ -137,7 +140,7 @@ cn_etf_basic:
   priority: [straightflush, amazingdata]
 
 cn_etf_bars_daily:
-  priority: [qdc, amazingdata]  # SF 扶摇基金接口仅提供前复权口径且不支持 adjust=none；主源切换为 QDC（不复权）+ AmazingData 交叉校验
+  priority: [qdc, amazingdata, tushare]  # SF 扶摇基金接口仅提供前复权口径且不支持 adjust=none；主源切换为 QDC（不复权）+ AmazingData / Tushare 交叉校验
   field_override:
     volume: amazingdata   # QDC tdx_mootdx 按整百股截断，成交量以 AD 为准（2012 年无 AD raw 时自动保留 QDC）
     amount: amazingdata   # QDC 早年存在 float32/整数元舍入，成交额以 AD 为准（2012 年无 AD raw 时自动保留 QDC）
@@ -198,6 +201,8 @@ cross_check:
     cn_stock_index_bars_daily: [".TI"]
   # 显式口径豁免：已知跨源统计口径差异字段不计入不一致
   exemptions:
+    cn_stock_daily_status:
+      "*": [limit_pct]        # QDC 按真实涨跌停价/昨收折算(含分位四舍五入与新股), AD PRICE_HIGH_LMT_RATE 为静态板率(且偶见口径滞后)
     cn_etf_bars_daily:
       "2014-05-05":
         159910.SZ: [amount]   # 1 股成交额 0.7 元被 AD 截断为 0.0；asset 已用 Tushare 修复为 0.7 元，豁免该日 amount 跨源比对

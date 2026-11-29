@@ -71,16 +71,11 @@ source_capabilities:
     minute_bars: true              # stk_mins（受 500 次/分 × 8000 行严格限频）
     tick_l2: false
     fundamentals: "full_but_limited"
-    rate_limits: "2000 积分阶梯：daily_basic/daily/trade_cal/fut_basic 可用；adj_factor 限 1 次/小时"
+    rate_limits: "2000 积分阶梯：daily_basic/daily/trade_cal/index_daily/fut_basic/dividend 可用；adj_factor 限 1 次/小时"
     adapter_status:
-      implemented_datasets: [stock]
+      implemented_datasets: [stock, etf, index, calendar, stock_basic, fundamental, daily_status, corporate_actions]
       todo_datasets:
-        - "daily_basic -> cn_stock_fundamental（★ 2000 积分核心价值：日频 PE/PB/PS/股息率/市值三源校验；注意 total_mv/circ_mv 原生单位为万元，需 * 10000 转元）"
-        - "trade_cal -> cn_calendar"
-        - "stock_basic -> cn_stock_basic"
-        - "index_daily -> cn_stock_index_bars_daily（用于与 SF+QDC 组成三源投票，仲裁 AD 口径分歧）"
         - "fut_basic -> cn_futures_contract_specs（补充期货合约乘数等静态规格）"
-        - "Adapter 增加 50x 错误重试/指数退避，Normalizer 补齐 .BJ 核验与 None->NaN 统一"
     unique_data:
       - "daily_basic（2000 积分无限频日频历史估值与股本市值）"
       - "fut_basic（期货合约静态规格覆盖全）"

@@ -8,6 +8,8 @@
   按需同步年度 Parquet 分片。
 * 本地 Parquet 按 ``Asia/Shanghai`` 日界毫秒过滤 ``ts``（避免 ``TRY_CAST(ts AS DATE)`` 返回 NULL），
   对 ``string`` / ``date32`` 日期列启用 PyArrow ``filters`` 下推加速单日查询。
+* 个股日线（``dataset == "stock"``）若原始 ``cn_daily_full`` 缺失复权因子列且本地存在
+  ``cn_adj_factor/full/``，自动按 ``d <= trade_date`` 最新值拼接 ``hfq_factor``。
 * HTTP 模式从环境变量或 ``config/.env`` 读取 ``QDC_API_KEY`` / ``QDC_DEVICE``，请求
   ``GET /v1/query``（``format=parquet`` + 游标分页）。
 """
@@ -22,9 +24,10 @@ import shutil
 import subprocess
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -35,7 +38,11 @@ from data.source_adapter import FETCH_TIMEOUT, FetchResult, SourceAdapter, Sourc
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["QdcAdapter"]
+__all__ = [
+    "QdcAdapter",
+    "load_qdc_adj_factor_table",
+    "lookup_qdc_adj_factor_asof",
+]
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _DEFAULT_BASE_URL = "https://data.qdc-data.com"
@@ -56,6 +63,8 @@ _DATASET_TO_SKU: dict[str, tuple[str, str | None]] = {
     "futures": ("cn_futures_1d", "bars"),
     "option": ("cn_opt_etf_1d", None),
 }
+
+_ADJ_FACTOR_CACHE: dict[Path, tuple[int, pd.DataFrame]] = {}
 
 
 def _read_qdc_secrets(secrets_path: str | Path) -> dict[str, str]:
@@ -98,6 +107,111 @@ def _canonicalize_qdc_code(value: str, *, fix_bse_xshe: bool = False) -> str:
     if val.endswith(".XBSE"):
         return val[: -len(".XBSE")] + ".BJ"
     return val
+
+
+def load_qdc_adj_factor_table(qdc_root: str | Path) -> pd.DataFrame:
+    """从本地 QDC ``cn_adj_factor/full/`` 加载规范化、按 ``(ticker, d)`` 升序排列的复权因子表。
+
+    基于目录内 Parquet 最大 ``mtime_ns`` 缓存解析结果；目录不存在时返回空表。
+    """
+    root = _normalize_qdc_root(Path(qdc_root))
+    adj_dir = root / "cn_adj_factor" / "full"
+    if not adj_dir.is_dir():
+        return pd.DataFrame(columns=["ticker", "d", "hfq_factor"])
+
+    all_file = adj_dir / "all.parquet"
+    files = [all_file] if all_file.is_file() else sorted(adj_dir.glob("*.parquet"))
+    if not files:
+        return pd.DataFrame(columns=["ticker", "d", "hfq_factor"])
+
+    resolved_dir = adj_dir.resolve()
+    mtime_ns = max(p.stat().st_mtime_ns for p in files)
+    cached = _ADJ_FACTOR_CACHE.get(resolved_dir)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+
+    raw = pd.concat([pd.read_parquet(p) for p in files], ignore_index=True)
+    if raw.empty:
+        empty = pd.DataFrame(columns=["ticker", "d", "hfq_factor"])
+        _ADJ_FACTOR_CACHE[resolved_dir] = (mtime_ns, empty)
+        return empty
+
+    sym_col = next(
+        (c for c in ("symbol", "ts_code", "code", "ticker") if c in raw.columns), None
+    )
+    date_col = next((c for c in ("d", "trade_date", "date") if c in raw.columns), None)
+    factor_col = next(
+        (c for c in ("hfq_factor", "adj_factor", "adjfactor") if c in raw.columns), None
+    )
+    if sym_col is None or date_col is None or factor_col is None:
+        empty = pd.DataFrame(columns=["ticker", "d", "hfq_factor"])
+        _ADJ_FACTOR_CACHE[resolved_dir] = (mtime_ns, empty)
+        return empty
+
+    raw_syms = raw[sym_col].astype(str)
+    sym_map = {
+        s: _canonicalize_qdc_code(s, fix_bse_xshe=True) for s in raw_syms.unique()
+    }
+    tickers = raw_syms.map(sym_map)
+    parsed_dates = pd.to_datetime(raw[date_col], errors="coerce").dt.date
+    factors = pd.to_numeric(raw[factor_col], errors="coerce").astype("float64")
+
+    valid = (
+        tickers.ne("")
+        & parsed_dates.notna()
+        & factors.notna()
+        & np.isfinite(factors)
+        & (factors > 0)
+    )
+    cleaned = pd.DataFrame(
+        {
+            "ticker": tickers.loc[valid].values,
+            "d": parsed_dates.loc[valid].values,
+            "hfq_factor": factors.loc[valid].values,
+        }
+    )
+    if not cleaned.empty:
+        cleaned = (
+            cleaned.sort_values(["ticker", "d"], kind="mergesort")
+            .drop_duplicates(subset=["ticker", "d"], keep="last")
+            .reset_index(drop=True)
+        )
+    _ADJ_FACTOR_CACHE[resolved_dir] = (mtime_ns, cleaned)
+    return cleaned
+
+
+def lookup_qdc_adj_factor_asof(
+    qdc_root: str | Path,
+    tickers: Sequence[str] | pd.Series,
+    trade_date: date,
+) -> pd.Series:
+    """按 ``d <= trade_date`` 检索指定标的的最新 QDC ``hfq_factor``；未命中返回 ``NaN``。"""
+    idx = (
+        tickers.index if isinstance(tickers, pd.Series) else pd.RangeIndex(len(tickers))
+    )
+    raw_series = pd.Series(tickers, index=idx, dtype="object")
+    if raw_series.empty:
+        return pd.Series(dtype="float64", index=idx)
+
+    adj_df = load_qdc_adj_factor_table(qdc_root)
+    if adj_df.empty:
+        return pd.Series(np.nan, index=idx, dtype="float64")
+
+    asof = adj_df[adj_df["d"] <= trade_date]
+    if asof.empty:
+        return pd.Series(np.nan, index=idx, dtype="float64")
+
+    latest_map = asof.drop_duplicates(subset=["ticker"], keep="last").set_index(
+        "ticker"
+    )["hfq_factor"]
+    raw_vals = raw_series.astype(str)
+    canon_map = {
+        s: _canonicalize_qdc_code(s, fix_bse_xshe=True) for s in raw_vals.unique()
+    }
+    norm_tickers = raw_vals.map(canon_map)
+    return pd.to_numeric(norm_tickers.map(latest_map), errors="coerce").astype(
+        "float64"
+    )
 
 
 class QdcAdapter(SourceAdapter):
@@ -511,6 +625,29 @@ class QdcAdapter(SourceAdapter):
         out["is_xr"] = norm_syms.isin(xr_set)
         return out
 
+    @staticmethod
+    def _attach_stock_adj_factor(
+        data_root: Path, df: pd.DataFrame, trade_date: date
+    ) -> pd.DataFrame:
+        if df.empty:
+            return df
+        for adj_col in ("hfq_factor", "adj_factor", "adjfactor"):
+            if adj_col in df.columns and df[adj_col].notna().any():
+                return df
+        sym_col = next(
+            (c for c in ("symbol", "ts_code", "code", "ticker") if c in df.columns),
+            None,
+        )
+        if sym_col is None:
+            return df
+        adj_df = load_qdc_adj_factor_table(data_root)
+        if adj_df.empty:
+            return df
+        mapped = lookup_qdc_adj_factor_asof(data_root, df[sym_col], trade_date)
+        out = df.copy()
+        out["hfq_factor"] = mapped.fillna(1.0).astype("float64").values
+        return out
+
     def _fetch_cli(self, dataset: str, trade_date: date) -> pd.DataFrame:
         data_root = self._resolve_cli_data_root()
         if dataset == "corporate_actions":
@@ -527,7 +664,10 @@ class QdcAdapter(SourceAdapter):
             raise FileNotFoundError(
                 f"QDC local dataset directory not found: {dataset_dir}"
             )
-        return self._read_cli_date_slice(dataset_dir, trade_date)
+        df = self._read_cli_date_slice(dataset_dir, trade_date)
+        if dataset == "stock" and not df.empty:
+            df = self._attach_stock_adj_factor(data_root, df, trade_date)
+        return df
 
     def _health_check_cli(self) -> bool:
         if self._local_dir is not None:

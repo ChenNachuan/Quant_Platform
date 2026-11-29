@@ -93,6 +93,7 @@ SEVERITY_CONFIGS: dict[str, DQCSeverityConfig] = {
     "C13": DQCSeverityConfig("drop", 0.01),  # Schema 必填列缺失
     "C14": DQCSeverityConfig("flag", None, "batch"),  # 非停牌状态空值率软告警
     "C15": DQCSeverityConfig("pass", 0.0, "batch"),  # 交易日历内部断档门禁
+    "C16": DQCSeverityConfig("flag", None, "batch"),  # 公司行动公告/登记日软空值率告警
     # 合法性
     "L01": DQCSeverityConfig("drop", 0.01),  # 负价格视为数据损坏
     "L02": DQCSeverityConfig("drop", 0.01),

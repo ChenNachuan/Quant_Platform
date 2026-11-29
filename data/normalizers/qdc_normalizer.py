@@ -2,13 +2,15 @@
 
 映射规则：
 * 代码后缀：``.XSHG -> .SH``、``.XSHE -> .SZ``、``.XBSE -> .BJ``，裸代码按前缀补全。
-  其中 ``cn_dividend``（``corporate_actions``）与 ``daily_status`` 的 ``92xxxx.XSHE`` 北交所错缀修复为 ``.BJ``。
+  其中 ``cn_dividend``（``corporate_actions``）、``daily_status`` 与 ``stock`` 的北交所错缀修复为 ``.BJ``。
+* 个股日线（``stock``）：按 ``validate_stock_ticker`` 剔除 B 股（``200xxx``/``900xxx`` 等）。
 * 时间转换：``ts``（Unix 毫秒）按 ``Asia/Shanghai`` 时区转无时区 ``datetime`` / ``trade_date``。
 * 复权因子：按 ``hfq_factor -> adj_factor -> adjfactor`` 优先级保留原值，缺失默认 ``1.0``，不因停牌覆写。
 * 基本面（``fundamental``）：``pe_latest_yr`` 优先映射为 ``pe_lyr``（回退 ``pe_static``），
   ``pb_excl_other_equity_mrq`` 优先映射为 ``pb``（回退 ``pb``）；剔除 B 股与停牌/无股本空行。
 * 公司行动（``corporate_actions``）：``cn_dividend`` 仅保留 ``实施分配``，原始每 10 股数值除以 10 转每股，
-  并按 ``dividend`` / ``bonus``（送股 + 转增）拆分为独立强类型事件行。
+  并按 ``dividend`` / ``bonus``（送股 + 转增）拆分为独立强类型事件行；同日同标的若同时存在 ``.XBSE`` 与
+  ``92xxxx.XSHE`` 镜像重复行则剔除 ``.XSHE`` 镜像以避免双倍加总。
 """
 
 from __future__ import annotations
@@ -246,10 +248,16 @@ def _normalize_daily_status(raw_df: pd.DataFrame) -> pd.DataFrame:
         else:
             df[price_col] = np.nan
 
+    # 清洗无涨跌幅限制日占位哨兵值（如 tushare.stk_limit 返回 up_limit=10000.0, down_limit=0.001/0.01）
+    unlim_sentinel = df["up_limit"] >= 9999.0
+    if unlim_sentinel.any():
+        df.loc[unlim_sentinel, "up_limit"] = np.nan
+        paired_down = unlim_sentinel & (df["down_limit"] <= 0.01)
+        df.loc[paired_down, "down_limit"] = np.nan
+
     if "limit_pct" in df.columns:
-        df["limit_pct"] = pd.to_numeric(df["limit_pct"], errors="coerce").astype(
-            "float64"
-        )
+        pct = pd.to_numeric(df["limit_pct"], errors="coerce").astype("float64")
+        df["limit_pct"] = pct.where((pct >= 0) & (pct < 10.0), np.nan)
     else:
         valid_ratio = (df["pre_close"] > 0) & df["up_limit"].notna()
         limit_pct = pd.Series(np.nan, index=df.index, dtype="float64")
@@ -307,16 +315,34 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
             df = df.rename(columns={alt: "ticker"})
             break
 
-    df["ticker"] = (
-        df["ticker"]
-        .astype(str)
-        .map(lambda v: _normalize_qdc_ticker(v, fix_bse_xshe=True))
+    raw_sym = df["ticker"].astype(str).str.strip()
+    df["_bse_xshe_mirror"] = raw_sym.str.endswith(".XSHE") & raw_sym.str[:2].isin(
+        _BSE_PREFIXES
     )
+    df["ticker"] = raw_sym.map(lambda v: _normalize_qdc_ticker(v, fix_bse_xshe=True))
     df = df[df["ticker"].map(validate_equity_ticker)].copy()
     df["ex_date"] = _safe_date_series(df["ex_date"])
     df = df[df["ex_date"].notna()].copy()
     if df.empty:
         return _finalize_corporate_actions(pd.DataFrame())
+
+    if df["_bse_xshe_mirror"].any():
+        native_keys = df.loc[
+            ~df["_bse_xshe_mirror"], ["ticker", "ex_date"]
+        ].drop_duplicates()
+        if not native_keys.empty:
+            has_native = (
+                df[["ticker", "ex_date"]]
+                .merge(
+                    native_keys.assign(_has_native=True),
+                    on=["ticker", "ex_date"],
+                    how="left",
+                )["_has_native"]
+                .astype("boolean")
+                .fillna(False)
+                .to_numpy()
+            )
+            df = df.loc[~(df["_bse_xshe_mirror"].to_numpy() & has_native)].copy()
 
     ann = (
         _safe_date_series(df["disclosure_date"])
@@ -440,7 +466,15 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
     )
 
     if "ticker" in df.columns and len(df) > 0:
-        df["ticker"] = df["ticker"].astype(str).map(_normalize_qdc_ticker)
+        fix_bse = dataset == "stock"
+        raw_syms = df["ticker"].astype(str)
+        sym_map = {
+            s: _normalize_qdc_ticker(s, fix_bse_xshe=fix_bse) for s in raw_syms.unique()
+        }
+        df["ticker"] = raw_syms.map(sym_map)
+        if dataset == "stock":
+            valid_map = {v: validate_stock_ticker(v) for v in set(sym_map.values())}
+            df = df[df["ticker"].map(valid_map).fillna(False)].copy()
 
     if "trade_date" in df.columns and len(df) > 0:
         non_null = df["trade_date"].dropna()

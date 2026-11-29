@@ -1,14 +1,17 @@
 """Tushare 标准化器（仅格式转换与单位换算）。
 
 边界处理：
-* 日线行情（``stock`` / ``etf``）：``vol``（手->股 ×100）、``amount``（千元->元 ×1000），停牌 ``suspend_d`` 映射为布尔值；``etf`` 过滤场内 ETF 代码段。
+* 日线行情（``stock`` / ``etf`` / ``index``）：``vol``（手->股 ×100）、``amount``（千元->元 ×1000），停牌 ``suspend_d`` 映射为布尔值；``etf`` 过滤场内 ETF 代码段；``index`` 将不冲突的 ``000xxx.CSI`` 规范为 ``000xxx.SH`` 并过滤合法指数代码。
+* 交易日历（``calendar``）：提取 ``cal_date`` / ``trade_date`` 输出标准 ``cn_calendar`` 结构。
 * 基础档案（``stock_basic``）：``SSE/SZSE/BSE -> SH/SZ/BJ``，剔除 ``Txxxxxx`` 与 B 股，缺失 ``market`` 按前缀补全。
 * 日频估值（``fundamental``）：``total_mv``/``circ_mv``（万元->元 ×10000）、``total_share``/``float_share``（万股->股 ×10000），``pe -> pe_lyr``。
 * 风控状态（``daily_status``）：非正参考价/涨跌停价置 ``NaN``，按收盘价与最高/最低价计算封板/触及标志。
-* 公司行动（``corporate_actions``）：``div_proc == '实施'``，按 ``dividend`` / ``bonus`` 拆分并合并同日同类型记录。
+* 公司行动（``corporate_actions``）：``div_proc == '实施'``，``ann_date`` 缺失回退 ``imp_ann_date``，送转按 ``stk_bo_rate + stk_co_rate``（缺失回退 ``stk_div``）拆分并合并同日同类型记录。
 """
 
 from __future__ import annotations
+
+import re
 
 import numpy as np
 import pandas as pd
@@ -16,6 +19,7 @@ import pandas as pd
 from core.asset_rules import (
     validate_equity_ticker,
     validate_etf_ticker,
+    validate_index_ticker,
     validate_stock_ticker,
 )
 from data.normalizers import (
@@ -23,6 +27,7 @@ from data.normalizers import (
     _coerce_and_finalize_bars,
     _finalize_corporate_actions,
     _infer_stock_market,
+    _normalize_calendar_frame,
     _safe_date_series,
 )
 
@@ -32,12 +37,16 @@ _SUPPORTED_DATASETS = frozenset(
     {
         "stock",
         "etf",
+        "index",
+        "calendar",
         "stock_basic",
         "fundamental",
         "daily_status",
         "corporate_actions",
     }
 )
+
+_SSE_CSI_INDEX_RE = re.compile(r"^(000\d{3})\.CSI$")
 
 # 同时存在 suspend_d 与 suspend 时，以 suspend_d 为主并先合并避免重命名冲突
 _SUSPEND_COALESCE_PRIMARY = "suspend_d"
@@ -329,6 +338,9 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
         if "ann_date" in df.columns
         else pd.Series(None, index=df.index, dtype="object")
     )
+    if "imp_ann_date" in df.columns:
+        imp_ann = _safe_date_series(df["imp_ann_date"])
+        ann = ann.where(ann.notna(), imp_ann)
     rec = (
         _safe_date_series(df["record_date"])
         if "record_date" in df.columns
@@ -339,6 +351,9 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
     bo = pd.to_numeric(df.get("stk_bo_rate"), errors="coerce").fillna(0.0)
     co = pd.to_numeric(df.get("stk_co_rate"), errors="coerce").fillna(0.0)
     stock_div = bo + co
+    if "stk_div" in df.columns:
+        stk_total = pd.to_numeric(df["stk_div"], errors="coerce").fillna(0.0)
+        stock_div = stock_div.where(stock_div > 0, stk_total)
 
     parts: list[pd.DataFrame] = []
     cash_mask = cash > 0
@@ -389,6 +404,8 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
     if dataset not in _SUPPORTED_DATASETS:
         raise ValueError(f"unsupported dataset: {dataset!r}")
 
+    if dataset == "calendar":
+        return _normalize_calendar_frame(raw_df, ("cal_date", "trade_date"))
     if dataset == "stock_basic":
         return _normalize_stock_basic(raw_df)
     if dataset == "fundamental":
@@ -415,9 +432,21 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
 
     df = df.rename(columns=SOURCE_COLUMN_MAP["tushare"])
 
-    if dataset == "etf" and "ticker" in df.columns:
+    if "ticker" in df.columns:
         df["ticker"] = df["ticker"].astype(str).str.strip()
-        df = df[df["ticker"].map(validate_etf_ticker)].copy()
+        if dataset == "etf":
+            df = df[df["ticker"].map(validate_etf_ticker)].copy()
+        elif dataset == "index":
+            existing_tickers = set(df["ticker"])
+            df["ticker"] = df["ticker"].map(
+                lambda t: (
+                    f"{m.group(1)}.SH"
+                    if (m := _SSE_CSI_INDEX_RE.match(t))
+                    and f"{m.group(1)}.SH" not in existing_tickers
+                    else t
+                )
+            )
+            df = df[df["ticker"].map(validate_index_ticker)].copy()
 
     if "trade_date" in df.columns:
         df["trade_date"] = _safe_date_series(df["trade_date"])

@@ -730,27 +730,46 @@ def build_reference_overrides(
                 if tickers:
                     overrides["universe"] = tickers
 
-        bars_dir = next(
-            (
-                d
-                for d in (
-                    root / "asset" / "cn_stock_bars_daily",
-                    root / "asset" / "bars_daily",
-                )
-                if d.exists()
-            ),
-            None,
-        )
-        if bars_dir is not None:
-            prior = [
-                f
-                for f in bars_dir.glob("*.parquet")
-                if f.stem <= data_date.strftime("%Y-%m-%d")
-            ]
-            if prior:
-                prev = pd.read_parquet(max(prior), columns=["ticker"])
-                if "ticker" in prev.columns:
-                    overrides["daily_tickers"] = sorted(set(prev["ticker"].astype(str)))
+        if canonical == "cn_stock_bars_daily":
+            fund_path = partition_path("cn_stock_fundamental", data_date, root)
+            if fund_path.exists():
+                fund_cols = set(pq.read_schema(fund_path).names)
+                read_cols = [c for c in ("ticker", "trade_date") if c in fund_cols]
+                if "ticker" in read_cols:
+                    fund_df = pd.read_parquet(fund_path, columns=read_cols)
+                    if "trade_date" in fund_df.columns:
+                        td = pd.to_datetime(
+                            fund_df["trade_date"], errors="coerce"
+                        ).dt.date
+                        fund_df = fund_df[td == data_date]
+                    if not fund_df.empty:
+                        overrides["daily_tickers"] = sorted(
+                            set(fund_df["ticker"].dropna().astype(str))
+                        )
+        else:
+            bars_dir = next(
+                (
+                    d
+                    for d in (
+                        root / "asset" / "cn_stock_bars_daily",
+                        root / "asset" / "bars_daily",
+                    )
+                    if d.exists()
+                ),
+                None,
+            )
+            if bars_dir is not None:
+                prior = [
+                    f
+                    for f in bars_dir.glob("*.parquet")
+                    if f.stem <= data_date.strftime("%Y-%m-%d")
+                ]
+                if prior:
+                    prev = pd.read_parquet(max(prior), columns=["ticker"])
+                    if "ticker" in prev.columns:
+                        overrides["daily_tickers"] = sorted(
+                            set(prev["ticker"].astype(str))
+                        )
     elif canonical in ("cn_etf_bars_daily", "cn_etf_bars_minute"):
         etf_basic = root / "asset" / "cn_etf_basic" / "etf_basic.parquet"
         tickers = _active_tickers_from_basic(etf_basic, data_date)

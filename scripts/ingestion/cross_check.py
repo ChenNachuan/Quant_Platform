@@ -70,6 +70,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"数据根目录路径（默认 {DATA_ROOT}）",
     )
     parser.add_argument(
+        "--sources",
+        default=None,
+        help="逗号分隔的指定备源列表（默认按 source_priority.yaml 全部备源）",
+    )
+    parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
         default="INFO",
@@ -93,6 +98,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         start = parse_date(args.start)
         end = parse_date(args.end) if args.end else start
         tables = resolve_tables(args.tables, args.group)
+        selected_sources = (
+            [s.strip() for s in args.sources.split(",") if s.strip()]
+            if args.sources
+            else None
+        )
         dates = resolve_trading_dates(
             start,
             end,
@@ -120,6 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     trade_date,
                     data_root=data_root,
                     fetch_missing_raw=args.fetch_missing_raw,
+                    sources=selected_sources,
                 )
             except FileNotFoundError as exc:
                 missing_raw += 1

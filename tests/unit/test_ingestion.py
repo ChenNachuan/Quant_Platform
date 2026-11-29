@@ -467,6 +467,7 @@ class TestSourcePriorityConfig:
             "straightflush",
             "qdc",
             "amazingdata",
+            "tushare",
         ]
         assert get_primary_source("cn_stock_fundamental_consensus") == "qdc"
         assert get_primary_source("cn_stock_tick") == "qdc"
@@ -1237,3 +1238,119 @@ class TestEtfK02RepairAndExemption:
             secondary_source="amazingdata",
         )
         assert set(res_err.mismatched_fields) == {"amount"}
+
+
+class TestDailyStatusAndFundamentalCrossCheckFixes:
+    def test_daily_status_both_suspended_and_limit_pct_exempt(self):
+        df_qdc = pd.DataFrame(
+            {
+                "ticker": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "trade_date": [TRADE_DATE] * 3,
+                "pre_close": [float("nan"), 10.0, float("nan")],
+                "up_limit": [float("nan"), 11.0, 11.0],
+                "down_limit": [float("nan"), 9.0, 9.0],
+                "limit_pct": [float("nan"), 0.10, 0.10],
+                "is_suspend": [True, False, False],
+            }
+        )
+        df_ad = pd.DataFrame(
+            {
+                "ticker": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "trade_date": [TRADE_DATE] * 3,
+                "pre_close": [15.0, 10.0, 10.0],
+                "up_limit": [float("nan"), 11.0, 11.0],
+                "down_limit": [float("nan"), 9.0, 9.0],
+                "limit_pct": [float("nan"), 0.1005, 0.10],
+                "is_suspend": [True, False, False],
+            }
+        )
+        res = cross_source_check(
+            df_qdc,
+            df_ad,
+            "cn_stock_daily_status",
+            TRADE_DATE,
+            secondary_source="amazingdata",
+        )
+        # 000001.SZ both suspended -> pre_close NaN vs 15.0 ignored;
+        # 000002.SZ limit_pct diff exempted in source_priority.yaml;
+        # 000003.SZ active stock missing pre_close in one side still flagged.
+        assert set(res.mismatched_fields) == {"pre_close"}
+        assert res.mismatched_fields["pre_close"].sample_tickers == ["000003.SZ"]
+
+    def test_fundamental_negative_pe_pb_vs_nan_treated_equivalent(self):
+        df_qdc = pd.DataFrame(
+            {
+                "ticker": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "trade_date": [TRADE_DATE] * 3,
+                "pe_ttm": [-15.2, 25.0, 12.0],
+                "pe_lyr": [-20.0, float("nan"), 10.0],
+                "pb": [1.5, 2.0, 1.2],
+                "ps_ttm": [float("nan"), 3.0, 2.5],
+                "total_market_cap": [1e10, 2e10, 3e10],
+                "float_market_cap": [8e9, 1.5e10, 2.5e10],
+                "total_shares": [1e9, 1e9, 1e9],
+                "float_shares": [8e8, 8e8, 8e8],
+            }
+        )
+        df_ts = df_qdc.copy()
+        df_ts.loc[0, "pe_ttm"] = float("nan")
+        df_ts.loc[0, "pe_lyr"] = float("nan")
+        df_ts.loc[0, "ps_ttm"] = -3.4
+        # Positive pe_ttm vs NaN on 000002.SZ must still be flagged
+        df_ts.loc[1, "pe_ttm"] = float("nan")
+
+        res = cross_source_check(
+            df_qdc,
+            df_ts,
+            "cn_stock_fundamental",
+            TRADE_DATE,
+            secondary_source="tushare",
+        )
+        assert set(res.mismatched_fields) == {"pe_ttm"}
+        assert res.mismatched_fields["pe_ttm"].sample_tickers == ["000002.SZ"]
+
+    def test_synthetic_adjfactor_is_skipped_while_real_adjfactor_is_checked(self):
+        from data.normalizers import normalize
+
+        sf_raw = pd.DataFrame(
+            {
+                "thscode": ["000001.SZ"],
+                "date": ["2025-03-03"],
+                "open_price": [10.0],
+                "high_price": [10.2],
+                "low_price": [9.8],
+                "close_price": [10.1],
+                "volume": [100000],
+                "turnover": [1010000.0],
+            }
+        )
+        ts_no_adj = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": ["20250303"],
+                "open": [10.0],
+                "high": [10.2],
+                "low": [9.8],
+                "close": [10.1],
+                "vol": [1000.0],
+                "amount": [1010.0],
+            }
+        )
+        primary_real = normalize(
+            "tushare", ts_no_adj.assign(adj_factor=12.34), dataset="stock"
+        )
+        backup_synth = normalize("straightflush", sf_raw, dataset="stock")
+        backup_real = normalize(
+            "tushare", ts_no_adj.assign(adj_factor=12.00), dataset="stock"
+        )
+        assert backup_synth.attrs.get("synthetic_adjfactor") is True
+        assert primary_real.attrs.get("synthetic_adjfactor") is False
+
+        res_skip = cross_source_check(
+            primary_real, backup_synth, "cn_stock_bars_daily", TRADE_DATE
+        )
+        assert res_skip.mismatched_fields == {}
+        res_cmp = cross_source_check(
+            primary_real, backup_real, "cn_stock_bars_daily", TRADE_DATE
+        )
+        assert set(res_cmp.mismatched_fields) == {"adjfactor"}

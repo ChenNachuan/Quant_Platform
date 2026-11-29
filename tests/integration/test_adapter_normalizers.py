@@ -84,6 +84,32 @@ class TestQdcNormalizer:
         assert out.loc[1, "suspend"] == True  # noqa: E712
         assert out.loc[1, "adjfactor"] == pytest.approx(8.45)
 
+    def test_stock_normalizer_drops_b_shares_and_fixes_bse_suffix(self):
+        ts_ms = int(datetime(2026, 1, 5, 0, 0, tzinfo=_SHANGHAI).timestamp() * 1000)
+        raw = pd.DataFrame(
+            {
+                "symbol": [
+                    "000001.XSHE",
+                    "200002.XSHE",
+                    "900901.XSHG",
+                    "920001.XSHE",
+                    "430047.XBSE",
+                ],
+                "ts": [ts_ms] * 5,
+                "open": [11.0, 5.0, 1.2, 20.0, 15.0],
+                "high": [11.5, 5.2, 1.3, 21.0, 15.5],
+                "low": [10.8, 4.9, 1.1, 19.5, 14.5],
+                "close": [11.2, 5.1, 1.25, 20.5, 15.2],
+                "volume": [100000, 20000, 10000, 50000, 30000],
+                "amount": [1120000.0, 102000.0, 12500.0, 1025000.0, 456000.0],
+                "hfq_factor": [112.3, 2.0, 1.5, 1.8, 2.1],
+            }
+        )
+        out = normalize_qdc("stock", raw)
+        assert out["ticker"].tolist() == ["000001.SZ", "920001.BJ", "430047.BJ"]
+        assert out["adjfactor"].tolist() == pytest.approx([112.3, 1.8, 2.1])
+        BARS_DAILY_SCHEMA.validate(out)
+
     def test_rejects_unsupported_dataset(self):
         with pytest.raises(ValueError, match="unsupported dataset"):
             normalize_qdc("futures", pd.DataFrame())

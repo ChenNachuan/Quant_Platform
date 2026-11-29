@@ -248,6 +248,116 @@ class TestIngestOrchestrator:
         landed = pd.read_parquet(outcome.asset_path)
         assert landed["adjfactor"].iloc[0] == pytest.approx(1.88)
 
+    def test_stock_daily_gap_fills_delisted_and_falls_back_to_qdc_adj_factor(
+        self, tmp_path: Path
+    ):
+        _seed_reference_data(tmp_path, [TRADE_DATE])
+        # Primary (straightflush): only active ticker 000001.SZ with adjfactor=1.0
+        sf_raw = pd.DataFrame(
+            {
+                "thscode": ["000001.SZ"],
+                "trade_date": [TRADE_DATE.strftime("%Y-%m-%d")],
+                "open_price": [10.0],
+                "high_price": [10.3],
+                "low_price": [9.7],
+                "close_price": [10.1],
+                "volume": [100000],
+                "turnover": [1010000.0],
+                "suspend": [False],
+            }
+        )
+        # Backup QDC raw: 000001.SZ (active), 000005.SZ (delisted), 200002.SZ (B-share)
+        qdc_raw = pd.DataFrame(
+            {
+                "symbol": ["000001.XSHE", "000005.XSHE", "200002.XSHE"],
+                "trade_date": [TRADE_DATE.strftime("%Y-%m-%d")] * 3,
+                "open": [99.0, 3.0, 5.0],
+                "high": [99.5, 3.1, 5.2],
+                "low": [98.5, 2.9, 4.8],
+                "close": [99.2, 3.05, 5.1],
+                "volume": [999, 50000, 10000],
+                "amount": [99999.0, 152500.0, 51000.0],
+                "hfq_factor": [112.5, 9.28, 2.0],
+            }
+        )
+        # Backup Tushare raw: includes a delisted .BJ ticker missing from QDC daily
+        ts_raw = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "832317.BJ"],
+                "trade_date": [TRADE_DATE.strftime("%Y%m%d")] * 2,
+                "open": [88.0, 4.0],
+                "high": [89.0, 4.2],
+                "low": [87.0, 3.9],
+                "close": [88.5, 4.1],
+                "vol": [100.0, 200.0],
+                "amount": [8850.0, 82.0],
+            }
+        )
+        # Local QDC cn_adj_factor archive covers 832317.BJ even though cn_daily_full omitted it
+        adj_dir = tmp_path / "raw" / "QDCData" / "cn_adj_factor" / "full"
+        adj_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "symbol": ["832317.XBSE"],
+                "d": [date(2020, 1, 1)],
+                "hfq_factor": [1.37],
+            }
+        ).to_parquet(adj_dir / "all.parquet", index=False)
+
+        save_raw(sf_raw, "straightflush", "cn_stock_bars_daily", TRADE_DATE, tmp_path)
+        save_raw(qdc_raw, "qdc", "cn_stock_bars_daily", TRADE_DATE, tmp_path)
+        save_raw(ts_raw, "tushare", "cn_stock_bars_daily", TRADE_DATE, tmp_path)
+
+        outcome = ingest_table(
+            "cn_stock_bars_daily",
+            TRADE_DATE,
+            from_raw=True,
+            cross_check=False,
+            data_root=tmp_path,
+        )
+        assert outcome.status == "success"
+        landed = pd.read_parquet(outcome.asset_path).set_index("ticker")
+        # B-share dropped; SF active + QDC delisted + Tushare .BJ all present
+        assert list(landed.index) == ["000001.SZ", "000005.SZ", "832317.BJ"]
+        # SF close (10.1) is NOT overwritten by QDC (99.2)
+        assert landed.loc["000001.SZ", "close"] == pytest.approx(10.1)
+        # Real QDC adjfactor applied to all rows including .BJ fallback
+        assert landed.loc["000001.SZ", "adjfactor"] == pytest.approx(112.5)
+        assert landed.loc["000005.SZ", "adjfactor"] == pytest.approx(9.28)
+        assert landed.loc["832317.BJ", "adjfactor"] == pytest.approx(1.37)
+
+    def test_tushare_backfill_uses_local_qdc_adj_factor_when_qdc_raw_absent(
+        self, tmp_path: Path
+    ):
+        hist_date = date(2005, 6, 15)
+        _seed_reference_data(tmp_path, [hist_date])
+        ts_raw = _tushare_raw_stock(hist_date, n=2, close=12.0).drop(
+            columns=["adj_factor"]
+        )
+        save_raw(ts_raw, "tushare", "cn_stock_bars_daily", hist_date, tmp_path)
+        adj_dir = tmp_path / "raw" / "QDCData" / "cn_adj_factor" / "full"
+        adj_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "symbol": ["000001.XSHE", "000002.XSHE"],
+                "d": [date(2005, 1, 1), date(2005, 6, 15)],
+                "hfq_factor": [4.56, 7.89],
+            }
+        ).to_parquet(adj_dir / "all.parquet", index=False)
+
+        outcome = ingest_table(
+            "cn_stock_bars_daily",
+            hist_date,
+            source="tushare",
+            from_raw=True,
+            cross_check=False,
+            data_root=tmp_path,
+        )
+        assert outcome.status == "success"
+        landed = pd.read_parquet(outcome.asset_path).set_index("ticker")
+        assert landed.loc["000001.SZ", "adjfactor"] == pytest.approx(4.56)
+        assert landed.loc["000002.SZ", "adjfactor"] == pytest.approx(7.89)
+
     def test_non_dqc_table_validates_schema_and_writes_source_tag(self, tmp_path: Path):
         cal_raw_1 = pd.DataFrame({"date": ["20250228"], "date_ms": [1740672000000]})
         save_raw(cal_raw_1, "straightflush", "cn_calendar", date(2025, 2, 28), tmp_path)
@@ -924,8 +1034,25 @@ class TestAmazingPullAndAdapters:
                 "amount": [999.95, 40401.25],  # AD 精确成交额
             }
         )
+        ts_raw = pd.DataFrame(
+            {
+                "ts_code": ["511830.SH", "510300.SH"],
+                "trade_date": ["20220822", "20220822"],
+                "open": [99.995, 4.000],
+                "high": [100.000, 4.050],
+                "low": [99.990, 3.980],
+                "close": [99.995, 4.020],
+                "vol": [0.1, 100.5],  # Tushare 手（*100 -> 10, 10050）
+                "amount": [0.99995, 40.40125],  # Tushare 千元（*1000）
+                "adj_factor": [
+                    1.05,
+                    1.15,
+                ],  # 主源 QDC 无实复权因子时应自动跳过 adjfactor 比对
+            }
+        )
         save_raw(qdc_raw, "qdc", "cn_etf_bars_daily", trade_day, tmp_path)
         save_raw(ad_raw, "amazingdata", "cn_etf_bars_daily", trade_day, tmp_path)
+        save_raw(ts_raw, "tushare", "cn_etf_bars_daily", trade_day, tmp_path)
 
         outcome = ingest_table(
             "cn_etf_bars_daily",
@@ -936,7 +1063,10 @@ class TestAmazingPullAndAdapters:
         )
         assert outcome.status == "success"
         assert outcome.source == "qdc"
-        assert outcome.cross_check_levels == {"amazingdata": "silent"}
+        assert outcome.cross_check_levels == {
+            "amazingdata": "silent",
+            "tushare": "silent",
+        }
 
         landed = (
             pd.read_parquet(outcome.asset_path)
@@ -953,6 +1083,46 @@ class TestAmazingPullAndAdapters:
             pytest.approx(40401.25),
             pytest.approx(999.95),
         ]
+
+    def test_cross_check_explicit_sources_and_synthetic_adjfactor_skip(
+        self, tmp_path: Path
+    ):
+        save_raw(
+            _straightflush_raw_stock(TRADE_DATE, close=10.0),
+            "straightflush",
+            "cn_stock_bars_daily",
+            TRADE_DATE,
+            tmp_path,
+        )
+        qdc_with_adj = _qdc_raw_stock(TRADE_DATE, close=10.0).copy()
+        qdc_with_adj["hfq_factor"] = 2.5
+        save_raw(qdc_with_adj, "qdc", "cn_stock_bars_daily", TRADE_DATE, tmp_path)
+        # Tushare 无 adj_factor 列（仅默认 1.0），通过 --sources tushare 显式校验应跳过 adjfactor
+        ts_no_adj = _tushare_raw_stock(TRADE_DATE, close=10.0).drop(
+            columns=["adj_factor"]
+        )
+        save_raw(ts_no_adj, "tushare", "cn_stock_bars_daily", TRADE_DATE, tmp_path)
+
+        rc = cross_check_cli.main(
+            [
+                "--start",
+                TRADE_DATE.isoformat(),
+                "--tables",
+                "cn_stock_bars_daily",
+                "--sources",
+                "tushare",
+                "--data-root",
+                str(tmp_path),
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(
+            cross_check_path("cn_stock_bars_daily", TRADE_DATE, tmp_path).read_text(
+                encoding="utf-8"
+            )
+        )
+        assert set(payload["comparisons"]) == {"tushare"}
+        assert payload["comparisons"]["tushare"]["level"] == "silent"
 
     def test_amazing_pull_supports_index_table(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1143,3 +1313,63 @@ class TestAmazingPullAndAdapters:
         )
         assert rc2 == 0
         assert query_calls == []
+
+    def test_stock_k02_missing_amount_repaired_from_local_akshare_raw(
+        self, tmp_path: Path
+    ):
+        trade_day = date(1993, 12, 23)
+        _seed_reference_data(tmp_path, [trade_day])
+
+        # 4 rows: 3 have NaN/0 amount (>5% threshold -> would reject K02 without repair),
+        # 2 of those exist in local akshare raw, 1 remains missing in backup -> 0/4 or 1/4...
+        # Use 25 rows where 3 have NaN amount (12% > 5%) and 2 are repaired by akshare (leaving 1/25 = 4% <= 5% dropped cleanly)
+        n = 25
+        ts_raw = _tushare_raw_stock(trade_day, n=n, close=8.0)
+        ts_raw.loc[0, "amount"] = float("nan")
+        ts_raw.loc[1, "amount"] = 0.0
+        ts_raw.loc[2, "amount"] = float("nan")
+        save_raw(ts_raw, "tushare", "cn_stock_bars_daily", trade_day, tmp_path)
+
+        ak_raw = pd.DataFrame(
+            {
+                "日期": ["1993-12-23", "1993-12-23"],
+                "股票代码": ["000001", "000002"],
+                "开盘": [9.99, 9.99],  # 仅补 amount，不得覆盖 OHLC/volume
+                "收盘": [9.99, 9.99],
+                "最高": [9.99, 9.99],
+                "最低": [9.99, 9.99],
+                "成交量": [100, 200],
+                "成交额": [8123456.0, 8234567.0],
+                "换手率": [1.0, 1.0],
+            }
+        )
+        save_raw(ak_raw, "akshare", "cn_stock_bars_daily", trade_day, tmp_path)
+
+        outcome = ingest_table(
+            "cn_stock_bars_daily",
+            trade_day,
+            source="tushare",
+            from_raw=True,
+            cross_check=False,
+            data_root=tmp_path,
+            run_type="backfill",
+        )
+        assert outcome.status == "success"
+        assert outcome.row_count == 24
+        landed = pd.read_parquet(outcome.asset_path)
+        assert len(landed) == 24
+        assert "000003.SZ" not in set(landed["ticker"])
+        r1 = landed.loc[landed["ticker"] == "000001.SZ"].iloc[0]
+        r2 = landed.loc[landed["ticker"] == "000002.SZ"].iloc[0]
+        assert r1["amount"] == pytest.approx(8123456.0)
+        assert r2["amount"] == pytest.approx(8234567.0)
+        # OHLC / volume / adjfactor 严格保留 tushare 原值
+        assert r1["close"] == pytest.approx(8.0)
+        assert int(r1["volume"]) == 1_000_000
+        assert r1["adjfactor"] == pytest.approx(1.05)
+        # 原始 tushare raw 保持不可变
+        raw_after = pd.read_parquet(
+            raw_path("tushare", "cn_stock_bars_daily", trade_day, tmp_path)
+        )
+        assert pd.isna(raw_after.loc[0, "amount"])
+        assert raw_after.loc[1, "amount"] == 0.0

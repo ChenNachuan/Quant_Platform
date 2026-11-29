@@ -33,6 +33,8 @@ _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _DEFAULT_BASE_URL = "https://fuyao.aicubes.cn"
 _BATCH_SIZE = 10  # historical-batch 接口单次最多 10 个代码
 _TICKER_LIST_PAGE_LIMIT = 10_000
+_CALENDAR_EPOCH = date(1990, 12, 19)
+_CALENDAR_CHUNK_YEARS = 10
 
 _TOKEN_ENV_KEYS = (
     "STRIGHT_FLUSH_TOKEN",
@@ -423,6 +425,54 @@ class StraightFlushAdapter(SourceAdapter):
         )
         items = (payload.get("data") or {}).get("item") or []
         return pd.DataFrame(items)
+
+    def fetch_full_calendar(
+        self,
+        start_date: date = _CALENDAR_EPOCH,
+        end_date: date | None = None,
+    ) -> pd.DataFrame:
+        """按 10 个自然年分片拉取完整 A 股交易日历（规避单次查询上限，去重并升序返回）。"""
+        if end_date is None:
+            end_date = date(date.today().year + 1, 12, 31)
+        if start_date > end_date:
+            return pd.DataFrame()
+
+        items: list[dict[str, Any]] = []
+        cur_start = start_date
+        while cur_start <= end_date:
+            chunk_end_year = min(
+                end_date.year, cur_start.year + _CALENDAR_CHUNK_YEARS - 1
+            )
+            chunk_end = min(end_date, date(chunk_end_year, 12, 31))
+            payload = self._request_json(
+                "/api/a-share/calendar/trading-days",
+                params={
+                    "start_date": cur_start.strftime("%Y%m%d"),
+                    "end_date": chunk_end.strftime("%Y%m%d"),
+                },
+            )
+            batch = (payload.get("data") or {}).get("item") or []
+            items.extend(batch)
+            if chunk_end >= end_date:
+                break
+            cur_start = date(chunk_end.year + 1, 1, 1)
+
+        df = pd.DataFrame(items)
+        if df.empty:
+            return df
+        if "date" in df.columns:
+            df = (
+                df.drop_duplicates(subset=["date"])
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+        elif "date_ms" in df.columns:
+            df = (
+                df.drop_duplicates(subset=["date_ms"])
+                .sort_values("date_ms")
+                .reset_index(drop=True)
+            )
+        return df
 
     def health_check(self) -> bool:
         """通过轻量级代码列表接口探测鉴权与连通性。"""

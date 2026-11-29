@@ -14,6 +14,20 @@ rules:
     boundary: "notnull: any missing required column or null value fails"
     description: "Required schema columns must not contain nulls"
 
+  - id: C16
+    name: corporate_actions_soft_dates_null_rate
+    severity: SOFT
+    type: custom_check
+    function: "checks.custom_checks.check_null_soft_fields"
+    params:
+      max_null_rate: 0.05
+      columns: [announce_date, record_date]
+    applicability: [reference]
+    threshold: "null rate of announce_date/record_date <= 5%"
+    threshold_source: statistical
+    boundary: "le 0.05: null rate at 5% passes, above fails"
+    description: "Corporate actions announce_date and record_date null rate"
+
   # ---- Legality ----
   - id: L17
     name: equity_ticker_format

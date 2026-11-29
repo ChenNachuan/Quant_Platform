@@ -230,6 +230,66 @@ class TestCorporateActionsSplitAndCrossCheck:
         assert res.matched_rows == 3
         assert res.mismatched_fields == {}
 
+    def test_qdc_bse_xshe_mirror_dedup_and_tushare_fallbacks(self):
+        # QDC 同时存在 920001.XBSE 与 920001.XSHE 同日同分红镜像时，应去重而非相加翻倍
+        qdc_dup = pd.DataFrame(
+            {
+                "symbol": ["920001.XBSE", "920001.XSHE"],
+                "progress": ["实施分配", "实施分配"],
+                "ex_date": ["2025-06-10", "2025-06-10"],
+                "disclosure_date": ["2025-06-03", "2025-06-03"],
+                "record_date": ["2025-06-09", "2025-06-09"],
+                "cash": [7.0, 7.0],
+                "bonus_share": [0.0, 0.0],
+                "convert_share": [0.0, 0.0],
+            }
+        )
+        qdc_norm = normalize("qdc", qdc_dup, dataset="corporate_actions")
+        assert len(qdc_norm) == 1
+        assert qdc_norm["ticker"].iloc[0] == "920001.BJ"
+        assert qdc_norm["cash_dividend"].iloc[0] == pytest.approx(0.7)
+
+        # Tushare ann_date 缺失回退 imp_ann_date；stk_bo_rate+stk_co_rate 为 0 回退 stk_div
+        ts_fb = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "div_proc": ["实施"],
+                "ex_date": ["19920323"],
+                "ann_date": [None],
+                "imp_ann_date": ["19920310"],
+                "record_date": ["19920320"],
+                "cash_div_tax": [0.2],
+                "stk_bo_rate": [0.0],
+                "stk_co_rate": [0.0],
+                "stk_div": [0.3],
+            }
+        )
+        ts_norm = normalize("tushare", ts_fb, dataset="corporate_actions")
+        assert ts_norm["announce_date"].dropna().tolist() == [
+            date(1992, 3, 10),
+            date(1992, 3, 10),
+        ]
+        bon = ts_norm[ts_norm["event_type"] == "bonus"].iloc[0]
+        assert bon["stock_dividend"] == pytest.approx(0.3)
+
+        # Tushare index 标准化：000300.CSI -> 000300.SH（仅当 .SH 不存在时）+ 单位换算
+        idx_raw = pd.DataFrame(
+            {
+                "ts_code": ["000300.CSI", "899050.BJ"],
+                "trade_date": ["20261120", "20261120"],
+                "open": [4000.0, 1200.0],
+                "high": [4050.0, 1220.0],
+                "low": [3990.0, 1190.0],
+                "close": [4020.0, 1210.0],
+                "vol": [1000.0, 500.0],
+                "amount": [2000.0, 600.0],
+            }
+        )
+        idx_norm = normalize("tushare", idx_raw, dataset="index")
+        assert idx_norm["ticker"].tolist() == ["000300.SH", "899050.BJ"]
+        assert idx_norm["volume"].tolist() == [100000, 50000]
+        assert idx_norm["amount"].tolist() == pytest.approx([2000000.0, 600000.0])
+
 
 class TestFundamentalAndDailyStatus:
     def test_fundamental_qdc_and_tushare_units_and_schema(self):
@@ -319,6 +379,54 @@ class TestFundamentalAndDailyStatus:
         ad_norm = normalize("amazingdata", ad_raw, dataset="daily_status")
         assert bool(ad_norm["is_limit_up"].iloc[0]) is True
         assert bool(ad_norm["touched_limit_up"].iloc[0]) is True
+        SCHEMA["cn_stock_daily_status"].validate(ad_norm)
+
+    def test_daily_status_unlimited_day_sentinels_masked_to_nan(self):
+        qdc_unlim = pd.DataFrame(
+            {
+                "symbol": ["600610.XSHG", "000001.XSHE"],
+                "date": [TRADE_DAY, TRADE_DAY],
+                "pre_close": [2.71, 11.79],
+                "up_limit": [10000.0, 12.97],
+                "down_limit": [0.001, 10.61],
+                "limit_status": ["finite", "finite"],
+                "is_st": [True, False],
+                "trading_state": ["traded", "traded"],
+                "close_limit_up": [False, False],
+                "close_limit_down": [False, False],
+                "touched_up": [False, False],
+                "touched_down": [False, False],
+                "is_xr": [False, False],
+            }
+        )
+        qdc_norm = normalize("qdc", qdc_unlim, dataset="daily_status")
+        row0 = qdc_norm.loc[qdc_norm["ticker"] == "600610.SH"].iloc[0]
+        assert pd.isna(row0["up_limit"])
+        assert pd.isna(row0["down_limit"])
+        assert pd.isna(row0["limit_pct"])
+        SCHEMA["cn_stock_daily_status"].validate(qdc_norm)
+
+        ad_unlim = pd.DataFrame(
+            {
+                "MARKET_CODE": ["688312.SH", "000001.SZ"],
+                "TRADE_DATE": ["20200608", "20200608"],
+                "PRECLOSE": [52.25, 14.00],
+                "HIGH_LIMITED": [10000.0, 15.40],
+                "LOW_LIMITED": [0.01, 12.60],
+                "PRICE_HIGH_LMT_RATE": [999.0, 0.10],
+                "IS_ST_SEC": ["0", "0"],
+                "IS_SUSP_SEC": ["0", "0"],
+                "IS_XR_SEC": ["0", "0"],
+                "high": [55.0, 14.5],
+                "low": [50.0, 13.8],
+                "close": [53.0, 14.2],
+            }
+        )
+        ad_norm = normalize("amazingdata", ad_unlim, dataset="daily_status")
+        ad_row0 = ad_norm.loc[ad_norm["ticker"] == "688312.SH"].iloc[0]
+        assert pd.isna(ad_row0["up_limit"])
+        assert pd.isna(ad_row0["down_limit"])
+        assert pd.isna(ad_row0["limit_pct"])
         SCHEMA["cn_stock_daily_status"].validate(ad_norm)
 
 

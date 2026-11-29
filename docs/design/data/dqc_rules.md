@@ -155,5 +155,7 @@ DQC **规则库**：基于四维质量体系（完整性 / 合法性 / 一致性
 
 核心约定:
 - 简单规则在 YAML 声明 (`column_check`)，复杂规则与 Schema 驱动校验在 `checks/custom_checks.py` 和 `checks/cross_checks.py` 实现，集中阈值覆盖配置在 [config/dqc_thresholds.yaml](../../../config/dqc_thresholds.yaml)。
-- K06–K08 跨粒度检查支持 `cn_stock_bars_*` 与 `cn_etf_bars_*`。
+- K02 在分钟线表（`cn_stock_bars_minute` / `cn_etf_bars_minute`）允许 1–99 股零股成交（`volume == 0` 且 `0 < amount <= max(OHLC) * 105`），避免误丢正常盘中零股分钟 bar（连带破坏 C03 240/241 根约束）；日频表与 `volume > 0 & amount == 0` 场景仍严格判失败。
+- K06–K08 跨粒度检查支持 `cn_stock_bars_*` 与 `cn_etf_bars_*`：K06/K07 默认豁免北交所（`.BJ`）收盘 3 分钟 VWAP 与 15:00 大宗/盘后固定成交口径差异（缺失分钟线或日有量分钟总量为 0 仍失败）；K08 仅聚合 `volume > 0` 有效成交分钟（全天零成交时回退全部分钟），避免零成交开盘沿用昨收占位 bar 误报高低极值越界。
+- K11 对 `cn_stock_bars_daily` 在 `build_reference_overrides` 侧取同日 `cn_stock_fundamental` 标的集合比对（当日基本面未入库时跳过，不再误与昨日日线自比）。
 - CLI 按需重验: `python -m data.dqc.report revalidate --source ... --table ... --start ... --end ...`

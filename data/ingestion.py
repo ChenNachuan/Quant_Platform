@@ -689,7 +689,11 @@ def _apply_skip_rules(
             mask = mask & ~s.str.endswith(skip_suffixes)
         return mask
 
-    return df_a.loc[_keep_mask(df_a["ticker"])], df_b.loc[_keep_mask(df_b["ticker"])]
+    out_a = df_a.loc[_keep_mask(df_a["ticker"])]
+    out_b = df_b.loc[_keep_mask(df_b["ticker"])]
+    out_a.attrs = dict(df_a.attrs)
+    out_b.attrs = dict(df_b.attrs)
+    return out_a, out_b
 
 
 def _is_exempt(
@@ -916,6 +920,9 @@ def cross_source_check(
         join_keys = ["ticker", "trade_date"]
     else:
         join_keys = ["ticker"]
+    skip_synthetic_adj = bool(df_a.attrs.get("synthetic_adjfactor")) or bool(
+        df_b.attrs.get("synthetic_adjfactor")
+    )
     canonical = resolve_table_name(table)
     df_a, df_b = _apply_skip_rules(df_a, df_b, canonical)
 
@@ -966,16 +973,29 @@ def cross_source_check(
             (vol_a == 0) & (vol_b == 0) & cls_a.notna() & cls_b.notna() & close_ok
         )
 
+    both_suspended = pd.Series(False, index=both.index, dtype=bool)
+    if {"is_suspend_a", "is_suspend_b"} <= set(both.columns):
+        both_suspended = both["is_suspend_a"].fillna(False).astype(bool) & both[
+            "is_suspend_b"
+        ].fillna(False).astype(bool)
+
     mismatched: dict[str, MismatchDetail] = {}
     for field in fields:
         col_a, col_b = f"{field}_a", f"{field}_b"
         if col_a not in both.columns or col_b not in both.columns:
             continue  # 仅比较双源均提供的字段
+        if field == "adjfactor" and skip_synthetic_adj:
+            continue  # 任一源仅由 Normalizer 默认填充 adjfactor=1.0 时跳过跨源比对
         a = pd.to_numeric(both[col_a], errors="coerce").astype("float64")
         b = pd.to_numeric(both[col_b], errors="coerce").astype("float64")
         na, nb = a.isna(), b.isna()
         valid = ~(na | nb)
         one_missing = na ^ nb
+        effective_one_missing = one_missing & ~both_suspended
+        if TOLERANCE_CLASS.get(field) == "pe_pb":
+            # 亏损股（负 PE/PS/PB）在部分源按规则置 NaN 而在另一些源保留负值，等价视为一致
+            neg_vs_nan = ((a < 0) & nb) | ((b < 0) & na)
+            effective_one_missing = effective_one_missing & ~neg_vs_nan
         diff = (a - b).abs()
         tol, mode = _field_tol(field)
         if mode == "absolute":
@@ -1000,11 +1020,11 @@ def cross_source_check(
                     ((b - cls_b).abs() / cls_b.abs().clip(lower=1e-9)) <= tol
                 )
             exempt_zero_vol = (
-                one_missing & zero_vol_close_ok & (a_is_close | b_is_close)
+                effective_one_missing & zero_vol_close_ok & (a_is_close | b_is_close)
             )
-            bad = bad | (one_missing & ~exempt_zero_vol)
+            bad = bad | (effective_one_missing & ~exempt_zero_vol)
         else:
-            bad = bad | one_missing
+            bad = bad | effective_one_missing
         is_exempt = pd.Series(False, index=both.index)
         if exemptions and not both.empty:
             is_exempt = _is_exempt(both["ticker"], field, exemptions)
@@ -1680,6 +1700,82 @@ def _obtain_raw(
     return fetched.df, fetched.watermark
 
 
+def _resolve_local_qdc_adj_root(data_root: str | os.PathLike[str]) -> Path | None:
+    root = Path(data_root)
+    candidates = [root / "raw" / "QDCData"]
+    try:
+        if root.resolve() == Path(DATA_ROOT).resolve():
+            env_dir = os.environ.get("QDC_DATA_DIR", "").strip()
+            if env_dir:
+                candidates.append(Path(env_dir))
+    except OSError:
+        pass
+    for cand in candidates:
+        if (cand / "cn_adj_factor" / "full").is_dir():
+            return cand
+    return None
+
+
+def _backfill_missing_tickers_for_stock_daily(
+    df: pd.DataFrame,
+    current_src: str,
+    trade_date: date,
+    *,
+    data_root: str | os.PathLike[str],
+) -> pd.DataFrame:
+    """用本地备源原始切片补齐主源缺失标的（如退市股），严禁覆写主源已有行。"""
+    if df.empty or "ticker" not in df.columns:
+        return df
+
+    from core.asset_rules import validate_stock_ticker
+    from data.normalizers import get_normalizer
+
+    seen_tickers: set[str] = set(df["ticker"].dropna().astype(str))
+    gap_frames: list[pd.DataFrame] = []
+    for gap_src in ("qdc", "amazingdata", "tushare"):
+        if gap_src == current_src:
+            continue
+        gap_raw = _load_raw_any(gap_src, "cn_stock_bars_daily", trade_date, data_root)
+        if gap_raw is None or gap_raw.empty:
+            continue
+        try:
+            gap_norm = get_normalizer(gap_src)("stock", gap_raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "skipping stock daily gap-fill from %r on %s: %s",
+                gap_src,
+                trade_date,
+                exc,
+            )
+            continue
+        if gap_norm.empty or "ticker" not in gap_norm.columns:
+            continue
+        tickers = gap_norm["ticker"].astype(str)
+        valid_map = {t: validate_stock_ticker(t) for t in tickers.unique()}
+        keep = tickers.map(valid_map).fillna(False) & ~tickers.isin(seen_tickers)
+        if not bool(keep.any()):
+            continue
+        matched = gap_norm.loc[keep].copy()
+        seen_tickers.update(matched["ticker"].dropna().astype(str))
+        gap_frames.append(matched)
+
+    if not gap_frames:
+        return df
+
+    combined = pd.concat([df, *gap_frames], ignore_index=True)
+    combined = combined.reindex(columns=df.columns)
+    if "volume" in df.columns and str(df["volume"].dtype) == "Int64":
+        combined["volume"] = (
+            pd.to_numeric(combined["volume"], errors="coerce").round().astype("Int64")
+        )
+    dedup_cols = [c for c in ("ticker", "trade_date") if c in combined.columns]
+    if dedup_cols:
+        combined = combined.drop_duplicates(subset=dedup_cols, keep="first")
+        sort_cols = [c for c in ("ticker", "trade_date") if c in combined.columns]
+        combined = combined.sort_values(sort_cols, kind="mergesort")
+    return combined.reset_index(drop=True)
+
+
 def _apply_field_overrides(
     df: pd.DataFrame,
     primary_src: str,
@@ -1700,44 +1796,95 @@ def _apply_field_overrides(
 
     from data.normalizers import get_normalizer
 
+    orig_attrs = dict(df.attrs)
     out = df.copy()
+    adj_overridden = False
     norm_dataset = _resolve_normalizer_dataset(canonical)
     for ov_src, fields in by_source.items():
+        is_stock_qdc_adj = (
+            canonical == "cn_stock_bars_daily"
+            and ov_src == "qdc"
+            and "adjfactor" in fields
+        )
+        ov_raw: pd.DataFrame | None = None
         try:
             ov_raw, _ = _obtain_raw(
                 ov_src, canonical, trade_date, data_root=data_root, from_raw=from_raw
             )
         except FileNotFoundError:
-            logger.warning(
-                "field_override source %r raw missing for %s %s; keeping primary %r fields %s",
-                ov_src,
-                canonical,
-                trade_date,
-                primary_src,
-                fields,
+            if not is_stock_qdc_adj:
+                logger.warning(
+                    "field_override source %r raw missing for %s %s; keeping primary %r fields %s",
+                    ov_src,
+                    canonical,
+                    trade_date,
+                    primary_src,
+                    fields,
+                )
+                continue
+
+        need_local_adj_mask = pd.Series(True, index=out.index, dtype=bool)
+        if ov_raw is not None:
+            ov_norm = get_normalizer(ov_src)(norm_dataset, ov_raw)
+            raw_has_qdc_adj = any(
+                c in ov_raw.columns for c in ("hfq_factor", "adj_factor", "adjfactor")
             )
-            continue
-        ov_norm = get_normalizer(ov_src)(norm_dataset, ov_raw)
-        join_keys = [
-            c
-            for c in ("ticker", "ex_date", "event_type", "trade_date")
-            if c in out.columns and c in ov_norm.columns
-        ]
-        valid_fields = [f for f in fields if f in ov_norm.columns]
-        if not join_keys or not valid_fields:
-            continue
-        ov_sub = ov_norm[join_keys + valid_fields].drop_duplicates(join_keys)
-        merged = out.merge(ov_sub, on=join_keys, how="left", suffixes=("", "_ov"))
-        for field in valid_fields:
-            ov_col = f"{field}_ov"
-            if ov_col in merged.columns:
-                combined = merged[ov_col].combine_first(merged[field])
-                if str(out[field].dtype) == "Int64":
-                    merged[field] = combined.astype("Int64")
-                else:
-                    merged[field] = combined
-                merged = merged.drop(columns=[ov_col])
-        out = merged
+            join_keys = [
+                c
+                for c in ("ticker", "ex_date", "event_type", "trade_date")
+                if c in out.columns and c in ov_norm.columns
+            ]
+            valid_fields = [
+                f
+                for f in fields
+                if f in ov_norm.columns
+                and not (is_stock_qdc_adj and f == "adjfactor" and not raw_has_qdc_adj)
+            ]
+            if join_keys and valid_fields:
+                ov_sub = ov_norm[join_keys + valid_fields].drop_duplicates(join_keys)
+                merged = out.merge(
+                    ov_sub, on=join_keys, how="left", suffixes=("", "_ov")
+                )
+                for field in valid_fields:
+                    ov_col = f"{field}_ov"
+                    if ov_col in merged.columns:
+                        if is_stock_qdc_adj and field == "adjfactor":
+                            need_local_adj_mask = pd.Series(
+                                merged[ov_col].isna().to_numpy(),
+                                index=out.index,
+                                dtype=bool,
+                            )
+                            if bool(merged[ov_col].notna().any()):
+                                adj_overridden = True
+                        combined = merged[ov_col].combine_first(merged[field])
+                        if str(out[field].dtype) == "Int64":
+                            merged[field] = combined.astype("Int64")
+                        else:
+                            merged[field] = combined
+                        merged = merged.drop(columns=[ov_col])
+                out = merged
+
+        if (
+            is_stock_qdc_adj
+            and bool(need_local_adj_mask.any())
+            and "ticker" in out.columns
+            and "adjfactor" in out.columns
+        ):
+            local_qdc = _resolve_local_qdc_adj_root(data_root)
+            if local_qdc is not None:
+                from data.adapters.qdc_adapter import lookup_qdc_adj_factor_asof
+
+                qdc_adj = lookup_qdc_adj_factor_asof(
+                    local_qdc, out.loc[need_local_adj_mask, "ticker"], trade_date
+                )
+                if qdc_adj.notna().any():
+                    adj_overridden = True
+                    out.loc[need_local_adj_mask, "adjfactor"] = qdc_adj.combine_first(
+                        out.loc[need_local_adj_mask, "adjfactor"]
+                    ).astype("float64")
+    out.attrs = dict(orig_attrs)
+    if adj_overridden:
+        out.attrs["synthetic_adjfactor"] = False
     return out
 
 
@@ -1849,6 +1996,103 @@ def _repair_etf_k02_from_tushare(
     return out
 
 
+def _repair_stock_k02_from_local_raw(
+    df: pd.DataFrame,
+    current_src: str,
+    trade_date: date,
+    *,
+    data_root: str | os.PathLike[str],
+) -> pd.DataFrame:
+    """用本地备源原始切片补齐股票日线中 ``volume > 0`` 但 ``amount`` 缺失/非正的记录。
+
+    仅做纯本地 ``raw/`` 补缺（不发起网络请求），仅回填缺失或非正 ``amount``，
+    保持 OHLC、``volume``、``adjfactor`` 与其余标的完全不变。
+    """
+    if df.empty or not {"ticker", "volume", "amount"} <= set(df.columns):
+        return df
+
+    vol = pd.to_numeric(df["volume"], errors="coerce")
+    amt = pd.to_numeric(df["amount"], errors="coerce")
+    need_mask = vol.notna() & (vol > 0) & (amt.isna() | (amt <= 0))
+    if not bool(need_mask.any()):
+        return df
+
+    from data.normalizers import get_normalizer
+
+    out = df.copy()
+    remaining_mask = need_mask.copy()
+    for bak_src in ("akshare", "qdc", "amazingdata", "straightflush", "tushare"):
+        if bak_src == current_src:
+            continue
+        bak_raw = _load_raw_any(bak_src, "cn_stock_bars_daily", trade_date, data_root)
+        if bak_raw is None or bak_raw.empty:
+            continue
+        try:
+            bak_norm = get_normalizer(bak_src)("stock", bak_raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "skipping stock K02 amount repair from %r on %s: %s",
+                bak_src,
+                trade_date,
+                exc,
+            )
+            continue
+        if bak_norm.empty or not {"ticker", "volume", "amount"} <= set(
+            bak_norm.columns
+        ):
+            continue
+
+        bak_vol = pd.to_numeric(bak_norm["volume"], errors="coerce")
+        bak_amt = pd.to_numeric(bak_norm["amount"], errors="coerce")
+        bak_valid = bak_vol.notna() & (bak_vol > 0) & bak_amt.notna() & (bak_amt > 0)
+        bak_clean = bak_norm.loc[bak_valid]
+        if bak_clean.empty:
+            continue
+
+        need_lookup = pd.DataFrame(
+            {"_ticker": out.loc[remaining_mask, "ticker"].astype(str)}
+        )
+        bak_lookup = pd.DataFrame(
+            {
+                "_ticker": bak_clean["ticker"].astype(str),
+                "_amt_bak": pd.to_numeric(bak_clean["amount"], errors="coerce"),
+            }
+        )
+        if "trade_date" in out.columns and "trade_date" in bak_clean.columns:
+            need_lookup["_td"] = pd.to_datetime(
+                out.loc[remaining_mask, "trade_date"], errors="coerce"
+            ).dt.date
+            bak_lookup["_td"] = pd.to_datetime(
+                bak_clean["trade_date"], errors="coerce"
+            ).dt.date
+            keys = ["_ticker", "_td"]
+        else:
+            keys = ["_ticker"]
+        bak_lookup = bak_lookup.drop_duplicates(keys)
+        merged = need_lookup.merge(bak_lookup, on=keys, how="left", sort=False)
+
+        matched_idx = out.index[remaining_mask]
+        rep_amt_s = pd.to_numeric(merged["_amt_bak"], errors="coerce")
+        has_fix = (rep_amt_s.notna() & (rep_amt_s > 0)).to_numpy()
+        if not bool(has_fix.any()):
+            continue
+
+        fix_idx = matched_idx[has_fix]
+        out["amount"] = pd.to_numeric(out["amount"], errors="coerce").astype("float64")
+        out.loc[fix_idx, "amount"] = rep_amt_s.to_numpy()[has_fix].astype("float64")
+        logger.info(
+            "repaired %d cn_stock_bars_daily K02 amount row(s) on %s via %s",
+            len(fix_idx),
+            trade_date,
+            bak_src,
+        )
+        remaining_mask.loc[fix_idx] = False
+        if not bool(remaining_mask.any()):
+            break
+
+    return out
+
+
 def cross_check_path(
     table: str,
     trade_date: str | date,
@@ -1927,15 +2171,22 @@ def run_cross_check_for_date(
     primary_df: pd.DataFrame | None = None,
     data_root: str | os.PathLike[str] = str(DATA_ROOT),
     fetch_missing_raw: bool = False,
+    sources: Sequence[str] | None = None,
 ) -> dict[str, ResponseLevel]:
     """对指定 ``(table, trade_date)`` 执行主备源交叉校验并落盘结果。"""
     from data.normalizers import get_normalizer
 
     canonical = resolve_table_name(table)
     priority = get_source_priority(canonical)
-    if len(priority) < 2:
-        return {}
-    primary_src, backups = priority[0], priority[1:]
+    if sources is None:
+        if len(priority) < 2:
+            return {}
+        primary_src, backups = priority[0], priority[1:]
+    else:
+        if not priority:
+            return {}
+        primary_src = priority[0]
+        backups = [s for s in dict.fromkeys(sources) if s != primary_src]
     norm_dataset = _resolve_normalizer_dataset(canonical)
 
     def _obtain_for_cross_check(src: str) -> pd.DataFrame:
@@ -1964,7 +2215,7 @@ def run_cross_check_for_date(
         except unavailable_errors as exc:
             # 若主源无 raw 或不支持该表（回补场景），以优先列表中首个可用源作比对基准
             fallback_df = None
-            for candidate in backups:
+            for candidate in priority[1:]:
                 try:
                     fallback_df = _obtain_for_cross_check(candidate)
                     effective_primary = candidate
@@ -2094,7 +2345,11 @@ def ingest_table(
                 src, canonical, trade_date, data_root=data_root, from_raw=from_raw
             )
             norm_df = get_normalizer(src)(norm_dataset, raw_df)
-            if is_primary:
+            if canonical == "cn_stock_bars_daily":
+                norm_df = _backfill_missing_tickers_for_stock_daily(
+                    norm_df, src, trade_date, data_root=data_root
+                )
+            if get_field_overrides(canonical):
                 norm_df = _apply_field_overrides(
                     norm_df,
                     src,
@@ -2103,10 +2358,14 @@ def ingest_table(
                     data_root=data_root,
                     from_raw=from_raw,
                 )
-                if canonical == "cn_etf_bars_daily":
-                    norm_df = _repair_etf_k02_from_tushare(
-                        norm_df, trade_date, data_root=data_root, from_raw=from_raw
-                    )
+            if canonical == "cn_stock_bars_daily":
+                norm_df = _repair_stock_k02_from_local_raw(
+                    norm_df, src, trade_date, data_root=data_root
+                )
+            if is_primary and canonical == "cn_etf_bars_daily":
+                norm_df = _repair_etf_k02_from_tushare(
+                    norm_df, trade_date, data_root=data_root, from_raw=from_raw
+                )
 
             dqc_group = TABLE_TO_DQC_GROUP.get(canonical)
             target = _resolve_asset_target_path(canonical, trade_date, data_root)
@@ -2223,10 +2482,14 @@ def ingest_table(
             if cross_check and should_cross_check(
                 src, canonical, trade_date, data_root=data_root
             ):
+                primary_for_cc = df_clean.copy()
+                primary_for_cc.attrs["synthetic_adjfactor"] = bool(
+                    norm_df.attrs.get("synthetic_adjfactor")
+                )
                 levels = run_cross_check_for_date(
                     canonical,
                     trade_date,
-                    primary_df=df_clean,
+                    primary_df=primary_for_cc,
                     data_root=data_root,
                 )
 

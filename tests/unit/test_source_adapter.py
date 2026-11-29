@@ -343,6 +343,8 @@ class TestTushareAdapter:
         assert t.list_datasets() == [
             "stock",
             "etf",
+            "index",
+            "calendar",
             "stock_basic",
             "fundamental",
             "daily_status",
@@ -390,6 +392,54 @@ class TestTushareAdapter:
             result.df.loc[result.df["ts_code"] == "159916.SZ", "adj_factor"].iloc[0]
             == 1.25
         )
+
+    def test_fetch_calendar_index_and_corporate_actions_by_tickers(self, monkeypatch):
+        import data.adapters.tushare_adapter as ts_mod
+
+        monkeypatch.setattr("time.sleep", lambda _s: None)
+        monkeypatch.setattr(ts_mod, "_INDEX_PAGE_LIMIT", 2)
+        t = TushareAdapter(token="fake")
+        mock_pro = MagicMock()
+        mock_pro.trade_cal.side_effect = [
+            pd.DataFrame({"cal_date": ["19901219", "19991230"]}),
+            pd.DataFrame({"cal_date": ["19991230", "20261120"]}),
+        ]
+        mock_pro.index_daily.side_effect = [
+            pd.DataFrame(
+                {
+                    "ts_code": ["000001.SH", "000300.SH"],
+                    "trade_date": ["20261120", "20261120"],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "ts_code": ["000300.SH", "899050.BJ"],
+                    "trade_date": ["20261120", "20261120"],
+                }
+            ),
+            pd.DataFrame(),
+        ]
+        mock_pro.dividend.side_effect = [
+            RuntimeError("抱歉，您每分钟最多访问该接口200次"),
+            pd.DataFrame({"ts_code": ["000001.SZ"], "ex_date": ["20240614"]}),
+            pd.DataFrame({"ts_code": ["600001.SH"], "ex_date": ["20050601"]}),
+        ]
+        with patch("tushare.pro_api", return_value=mock_pro):
+            cal_res = t.fetch("calendar", date(2026, 11, 20))
+            idx_res = t.fetch("index", date(2026, 11, 20))
+            div_df = t.fetch_corporate_actions_by_tickers(
+                ["000001.SZ", "600001.SH", "000001.SZ"]
+            )
+
+        assert cal_res.df["cal_date"].tolist() == ["19901219", "19991230", "20261120"]
+        assert idx_res.df["ts_code"].tolist() == [
+            "000001.SH",
+            "000300.SH",
+            "899050.BJ",
+        ]
+        assert mock_pro.index_daily.call_count == 3
+        assert div_df["ts_code"].tolist() == ["000001.SZ", "600001.SH"]
+        assert mock_pro.dividend.call_count == 3
 
 
 class TestAmazingdataAdapter:
@@ -811,6 +861,89 @@ class TestQdcAdapter:
         assert result.row_count == 1
         assert result.df["close"].iloc[0] == pytest.approx(11.5)
         assert q.health_check() is True
+
+    def test_local_parquet_mode_attaches_cn_adj_factor_asof(self, tmp_path: Path):
+        qdc_root = tmp_path / "QDCData"
+        daily_dir = qdc_root / "cn_daily_full" / "full"
+        adj_dir = qdc_root / "cn_adj_factor" / "full"
+        daily_dir.mkdir(parents=True)
+        adj_dir.mkdir(parents=True)
+        tz = ZoneInfo("Asia/Shanghai")
+        ts_day = int(datetime(2020, 1, 2, 0, 0, tzinfo=tz).timestamp() * 1000)
+        pd.DataFrame(
+            {
+                "symbol": ["000001.XSHE", "600519.XSHG", "000002.XSHE"],
+                "ts": [ts_day] * 3,
+                "close": [16.5, 1130.0, 32.0],
+            }
+        ).to_parquet(daily_dir / "2020.parquet", index=False)
+        pd.DataFrame(
+            {
+                "symbol": [
+                    "000001.XSHE",
+                    "000001.XSHE",
+                    "000001.XSHE",
+                    "600519.XSHG",
+                ],
+                "d": [
+                    date(1991, 4, 3),
+                    date(2019, 6, 26),
+                    date(2020, 7, 15),
+                    date(2019, 6, 28),
+                ],
+                "hfq_factor": [1.0, 110.25, 115.0, 5.42],
+            }
+        ).to_parquet(adj_dir / "all.parquet", index=False)
+
+        q = QdcAdapter(local_dir=tmp_path, secrets_path=tmp_path / "missing.env")
+        result = q.fetch("stock", date(2020, 1, 2))
+        by_sym = result.df.set_index("symbol")["hfq_factor"]
+        assert by_sym["000001.XSHE"] == pytest.approx(110.25)
+        assert by_sym["600519.XSHG"] == pytest.approx(5.42)
+        assert by_sym["000002.XSHE"] == pytest.approx(1.0)
+
+    def test_tushare_fetch_stock_daily_range_paginates_and_dedups(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import sys
+        import types
+        from data.adapters.tushare_adapter import TushareAdapter
+
+        calls: list[dict] = []
+
+        class FakePro:
+            def daily(self, **kwargs):
+                calls.append(kwargs)
+                offset = kwargs.get("offset", 0)
+                if offset == 0:
+                    return pd.DataFrame(
+                        {
+                            "ts_code": ["000002.SZ", "000001.SZ"],
+                            "trade_date": ["19910515", "19910515"],
+                            "close": [10.0, 20.0],
+                        }
+                    )
+                if offset == 2:
+                    return pd.DataFrame(
+                        {
+                            "ts_code": ["000001.SZ", "600601.SH"],
+                            "trade_date": ["19910515", "19910516"],
+                            "close": [20.0, 30.0],
+                        }
+                    )
+                return pd.DataFrame()
+
+        fake_ts = types.SimpleNamespace(pro_api=lambda _tok: FakePro())
+        monkeypatch.setitem(sys.modules, "tushare", fake_ts)
+        adapter = TushareAdapter(
+            token="test-tok", secrets_path=tmp_path / "missing.env"
+        )
+        out = adapter.fetch_stock_daily_range(
+            date(1991, 5, 1), date(1991, 5, 20), chunk_days=30, page_limit=2
+        )
+        assert len(calls) == 3
+        assert len(out) == 3
+        assert out["ts_code"].tolist() == ["000001.SZ", "000002.SZ", "600601.SH"]
 
     def test_http_parquet_pagination_and_headers(self, tmp_path: Path):
         page1_df = pd.DataFrame(
@@ -1246,6 +1379,37 @@ class TestStraightFlushAdapter:
         s = StraightFlushAdapter(token="k", secrets_path=tmp_path / "missing.env")
         with pytest.raises(ValueError, match="unsupported"):
             s.fetch("crypto", date(2026, 1, 5))
+
+    def test_fetch_full_calendar_chunks_and_dedups(self, tmp_path: Path):
+        def _resp(items):
+            r = MagicMock(spec=requests.Response)
+            r.status_code = 200
+            r.json.return_value = {"code": 0, "data": {"item": items}}
+            return r
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            _resp([{"date": "19991230"}, {"date": "19901219"}]),
+            _resp([{"date": "20000104"}, {"date": "19991230"}]),
+            _resp([{"date": "20120629"}]),
+        ]
+        s = StraightFlushAdapter(token="k", secrets_path=tmp_path / "missing.env")
+        s._session = mock_session
+
+        df = s.fetch_full_calendar(
+            start_date=date(1990, 12, 19), end_date=date(2012, 6, 30)
+        )
+        assert df["date"].tolist() == ["19901219", "19991230", "20000104", "20120629"]
+        assert mock_session.get.call_count == 3
+        params_list = [c.kwargs["params"] for c in mock_session.get.call_args_list]
+        assert params_list == [
+            {"start_date": "19901219", "end_date": "19991231"},
+            {"start_date": "20000101", "end_date": "20091231"},
+            {"start_date": "20100101", "end_date": "20120630"},
+        ]
+        assert s.fetch_full_calendar(
+            start_date=date(2020, 1, 1), end_date=date(2019, 1, 1)
+        ).empty
 
 
 # ---------------------------------------------------------------------------

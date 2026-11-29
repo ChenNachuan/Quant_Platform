@@ -1481,7 +1481,7 @@ class TestExtendedDqcRuleCoverage:
                     assert len(rule["boundary"]) > 0
                 by_id.setdefault(rule["id"], []).append((fname, rule))
 
-        assert len(by_id) == 69
+        assert len(by_id) == 70
         for rid, occurrences in by_id.items():
             if len(occurrences) > 1:
                 base_fname, base = occurrences[0]
@@ -1537,6 +1537,46 @@ class TestExtendedDqcRuleCoverage:
         )
         assert {r.rule_id: r for r in hard_gap}["C15"].failing_count == 2
 
+        # 1b. cn_calendar C15: pre-2005 20-day Spring Festival passes, >21 fails, post-2005 13 fails
+        cal_pre_2005_ok = pd.DataFrame(
+            {
+                "trade_date": [
+                    pd.Timestamp("1999-02-09").date(),
+                    pd.Timestamp("1999-03-01").date(),
+                ]
+            }
+        )
+        hard_pre_ok, _ = run_all_checks(
+            cal_pre_2005_ok, today, "calendar", overrides={"today": today}
+        )
+        assert {r.rule_id: r for r in hard_pre_ok}["C15"].failing_count == 0
+
+        cal_pre_2005_bad = pd.DataFrame(
+            {
+                "trade_date": [
+                    pd.Timestamp("1999-02-01").date(),
+                    pd.Timestamp("1999-03-01").date(),
+                ]
+            }
+        )
+        hard_pre_bad, _ = run_all_checks(
+            cal_pre_2005_bad, today, "calendar", overrides={"today": today}
+        )
+        assert {r.rule_id: r for r in hard_pre_bad}["C15"].failing_count == 2
+
+        cal_post_2005_bad = pd.DataFrame(
+            {
+                "trade_date": [
+                    pd.Timestamp("2025-01-02").date(),
+                    pd.Timestamp("2025-01-15").date(),
+                ]
+            }
+        )
+        hard_post_bad, _ = run_all_checks(
+            cal_post_2005_bad, today, "calendar", overrides={"today": today}
+        )
+        assert {r.rule_id: r for r in hard_post_bad}["C15"].failing_count == 2
+
         # 2. cn_stock_basic: clean + K14 date order + T10 future list_date
         sb_clean = pd.DataFrame(
             [
@@ -1581,8 +1621,8 @@ class TestExtendedDqcRuleCoverage:
                     "stock_dividend": 0.0,
                     "rights_price": np.nan,
                     "rights_ratio": np.nan,
-                    "announce_date": pd.NaT,
-                    "record_date": pd.NaT,
+                    "announce_date": pd.Timestamp("2025-02-20").date(),
+                    "record_date": pd.Timestamp("2025-03-02").date(),
                 }
             ]
         )
@@ -1594,11 +1634,14 @@ class TestExtendedDqcRuleCoverage:
         ca_dirty = ca_clean.copy()
         ca_dirty.loc[0, "cash_dividend"] = -1.0
         ca_dirty.loc[0, "ex_date"] = pd.Timestamp("2025-06-01").date()
+        ca_dirty.loc[0, "announce_date"] = pd.NaT
+        ca_dirty.loc[0, "record_date"] = pd.NaT
         hard_d, soft_d = run_all_checks(
             ca_dirty, today, "corporate_actions", overrides={"today": today}
         )
         assert {r.rule_id: r for r in hard_d}["L18"].failing_count == 1
         assert {r.rule_id: r for r in soft_d}["T11"].failing_count == 1
+        assert {r.rule_id: r for r in soft_d}["C16"].failing_count == 1
 
         # 4. cn_stock_daily_status: clean + K15 contradiction + C14 SOFT nullable rate
         ds_clean = pd.DataFrame(
@@ -1790,3 +1833,149 @@ class TestExtendedDqcRuleCoverage:
             tmp_path, "cn_stock_index_bars_daily", date(2025, 3, 3)
         )
         assert "universe" not in ov_idx
+
+
+class TestP0P1MicrostructureAndK11Regression:
+    """P0/P1 DQC fixes: K02 minute odd-lot, K06/K07 BJ exempt, K08 active-bar filter, K11 no self-compare."""
+
+    def test_K02_minute_odd_lot_passes_while_daily_and_anomalies_fail(self):
+        from data.dqc.checks.custom_checks import check_volume_amount_match
+
+        minute_df = pd.DataFrame(
+            {
+                "ticker": ["688089.SH", "688089.SH", "688089.SH", "688089.SH"],
+                "trade_date": ["2026-11-18"] * 4,
+                "datetime": pd.date_range("2026-11-18 09:31", periods=4, freq="min"),
+                "open": [10.0, 10.0, 10.0, 10.0],
+                "high": [10.2, 10.2, 10.2, 10.2],
+                "low": [9.9, 9.9, 9.9, 9.9],
+                "close": [10.0, 10.0, 10.0, 10.0],
+                "volume": [0, 0, 100, 0],
+                "amount": [500.0, 5000.0, 0.0, 0.0],
+            }
+        )
+        res_min = check_volume_amount_match(minute_df, table="cn_stock_bars_minute")
+        assert list(res_min) == [False, True, True, False]
+
+        daily_df = minute_df.drop(columns=["datetime"]).iloc[[0]].copy()
+        res_daily = check_volume_amount_match(daily_df, table="cn_stock_bars_daily")
+        assert bool(res_daily.iloc[0]) is True
+
+    def test_K06_K07_bse_value_diff_exempt_but_missing_or_zero_sum_fail(self):
+        from data.dqc.checks.cross_checks import (
+            check_daily_vs_minute_close,
+            check_daily_vs_minute_volume,
+        )
+
+        daily = pd.DataFrame(
+            {
+                "ticker": ["920124.BJ", "920125.BJ", "920126.BJ", "000001.SZ"],
+                "trade_date": ["2026-11-18"] * 4,
+                "close": [16.39, 10.00, 10.00, 12.00],
+                "volume": [416558, 1000, 1000, 1000],
+                "suspend": [False, False, False, False],
+            }
+        )
+        minute = pd.DataFrame(
+            {
+                "ticker": ["920124.BJ", "920125.BJ", "000001.SZ"],
+                "trade_date": ["2026-11-18"] * 3,
+                "datetime": pd.to_datetime(["2026-11-18 15:00"] * 3),
+                "close": [16.42, 10.00, 12.05],
+                "volume": [916600, 0, 1000],
+            }
+        )
+        k06 = check_daily_vs_minute_close(daily, minute, tolerance=0.01)
+        assert (
+            bool(k06.loc[("920124.BJ", "2026-11-18")]) is False
+        )  # .BJ closing diff exempt
+        assert bool(k06.loc[("920126.BJ", "2026-11-18")]) is True  # missing bars fail
+        assert bool(k06.loc[("000001.SZ", "2026-11-18")]) is True  # non-BJ diff fails
+
+        k07 = check_daily_vs_minute_volume(daily, minute, max_rel_diff=0.001)
+        assert (
+            bool(k07.loc[("920124.BJ", "2026-11-18")]) is False
+        )  # .BJ block-trade diff exempt
+        assert (
+            bool(k07.loc[("920125.BJ", "2026-11-18")]) is True
+        )  # active day zero min vol fails
+        assert bool(k07.loc[("920126.BJ", "2026-11-18")]) is True  # missing bars fail
+
+    def test_K08_ignores_zero_volume_placeholder_bars_when_active_bars_exist(self):
+        from data.dqc.checks.cross_checks import check_daily_vs_minute_hl
+
+        daily = pd.DataFrame(
+            {
+                "ticker": ["688001.SH", "688002.SH"],
+                "trade_date": ["2026-11-18", "2026-11-18"],
+                "high": [10.5, 10.5],
+                "low": [10.0, 10.0],
+                "suspend": [False, False],
+            }
+        )
+        minute = pd.DataFrame(
+            {
+                "ticker": ["688001.SH", "688001.SH", "688002.SH"],
+                "trade_date": ["2026-11-18"] * 3,
+                "datetime": pd.to_datetime(
+                    ["2026-11-18 09:31", "2026-11-18 09:32", "2026-11-18 09:31"]
+                ),
+                "high": [10.8, 10.4, 10.8],
+                "low": [9.8, 10.1, 10.1],
+                "volume": [0, 500, 0],  # 688001 has active bar; 688002 is all-zero-vol
+            }
+        )
+        k08 = check_daily_vs_minute_hl(daily, minute)
+        assert bool(k08.loc[("688001.SH", "2026-11-18")]) is False
+        assert bool(k08.loc[("688002.SH", "2026-11-18")]) is True
+
+    def test_K11_daily_bars_uses_fundamental_not_prior_daily(self, tmp_path):
+        from datetime import date
+        from data.dqc.checks.custom_checks import check_fund_vs_daily_tickers
+        from data.dqc.report import build_reference_overrides
+
+        d_dir = tmp_path / "asset" / "cn_stock_bars_daily"
+        d_dir.mkdir(parents=True)
+        pd.DataFrame({"ticker": [f"0000{i:02d}.SZ" for i in range(10)]}).to_parquet(
+            d_dir / "2026-11-17.parquet", index=False
+        )
+        # Without cn_stock_fundamental on 2026-11-18, daily_tickers must NOT come from prior bars_daily
+        ov_no_fund = build_reference_overrides(
+            tmp_path, "cn_stock_bars_daily", date(2026, 11, 18)
+        )
+        assert "daily_tickers" not in ov_no_fund
+        df_daily = pd.DataFrame({"ticker": ["000001.SZ"]})
+        assert (
+            bool(
+                check_fund_vs_daily_tickers(
+                    df_daily,
+                    daily_tickers=ov_no_fund.get("daily_tickers"),
+                    table=ov_no_fund["table"],
+                ).iloc[0]
+            )
+            is False
+        )
+
+        # When cn_stock_fundamental exists for 2026-11-18, K11 compares against it
+        f_dir = tmp_path / "asset" / "cn_stock_fundamental"
+        f_dir.mkdir(parents=True)
+        pd.DataFrame(
+            {
+                "ticker": [f"6000{i:02d}.SH" for i in range(8)],
+                "trade_date": [date(2026, 11, 18)] * 8,
+            }
+        ).to_parquet(f_dir / "2026-11.parquet", index=False)
+        ov_with_fund = build_reference_overrides(
+            tmp_path, "cn_stock_bars_daily", date(2026, 11, 18)
+        )
+        assert len(ov_with_fund["daily_tickers"]) == 8
+        assert (
+            bool(
+                check_fund_vs_daily_tickers(
+                    df_daily,
+                    daily_tickers=ov_with_fund.get("daily_tickers"),
+                    table=ov_with_fund["table"],
+                ).iloc[0]
+            )
+            is True
+        )

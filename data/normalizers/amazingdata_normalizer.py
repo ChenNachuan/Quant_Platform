@@ -7,7 +7,7 @@
 - 指数成交量：AmazingData ``EXTRA_INDEX_A`` 日线对上交所（``.SH``）指数按手回报，
   需 ``* 100`` 转为股；深交所（``.SZ``）/北交所（``.BJ``）按股回报保持原值，最终统一转为可空 ``Int64``。
 - 基础档案（``stock_basic``）：规范 ``MARKET_CODE``/``LISTPLATE_NAME``/``IS_LISTED``/``OLD_CODE``（北交所平移旧码）。
-- 风控状态（``daily_status``）：``PRECLOSE/HIGH_LIMITED/LOW_LIMITED`` 转浮点（非正置 NaN），
+- 风控状态（``daily_status``）：``PRECLOSE/HIGH_LIMITED/LOW_LIMITED`` 转浮点（非正与无限制哨兵置 NaN），
   ``IS_ST_SEC/IS_SUSP_SEC/IS_XR_SEC``（``'1'/'0'``）转布尔，并结合收盘/高低价计算封板与触及标志。
 - 公司行动（``corporate_actions``）：``DVD_PER_SHARE_*`` 与 ``RATIO`` 原生即每股口径，拆分为 ``dividend`` / ``bonus`` / ``rights``。
 """
@@ -246,14 +246,21 @@ def _normalize_daily_status(raw_df: pd.DataFrame) -> pd.DataFrame:
         else:
             df[price_col] = np.nan
 
+    # 清洗无涨跌幅限制日哨兵值（HIGH_LIMITED >= 9999 配对 LOW_LIMITED <= 0.01）
+    unlim_sentinel = df["up_limit"] >= 9999.0
+    if unlim_sentinel.any():
+        df.loc[unlim_sentinel, "up_limit"] = np.nan
+        paired_down = unlim_sentinel & (df["down_limit"] <= 0.01)
+        df.loc[paired_down, "down_limit"] = np.nan
+
     if "PRICE_HIGH_LMT_RATE" in df.columns:
         pct = pd.to_numeric(df["PRICE_HIGH_LMT_RATE"], errors="coerce").astype(
             "float64"
         )
-        df["limit_pct"] = pct.where(pct >= 0, np.nan)
+        df["limit_pct"] = pct.where((pct >= 0) & (pct < 10.0), np.nan)
     elif "limit_pct" in df.columns:
         pct = pd.to_numeric(df["limit_pct"], errors="coerce").astype("float64")
-        df["limit_pct"] = pct.where(pct >= 0, np.nan)
+        df["limit_pct"] = pct.where((pct >= 0) & (pct < 10.0), np.nan)
     else:
         valid_ratio = (df["pre_close"] > 0) & df["up_limit"].notna()
         limit_pct = pd.Series(np.nan, index=df.index, dtype="float64")

@@ -310,16 +310,27 @@ def check_daily_status_nullable_rate(
     return pd.Series([False], index=["__aggregate__"])
 
 
+_CALENDAR_MODERN_GAP_CUTOFF = pd.Timestamp("2005-01-01")
+_CALENDAR_PRE_2005_MAX_GAP_DAYS = 21
+
+
 def check_calendar_gaps(df: pd.DataFrame, max_gap_days: int = 12, **_) -> pd.Series:
-    """C15：交易日历区间内非空且相邻交易日间隔须 <= *max_gap_days*。"""
+    """C15：交易日历区间内非空且相邻交易日间隔须 <= *max_gap_days*（2005 年前春节长假放宽至 21 天）。"""
     dc = _date_col(df) or "trade_date"
     if df.empty or dc not in df.columns:
         return pd.Series([True], index=["__aggregate__"])
     dates = pd.to_datetime(df[dc], errors="coerce").dropna().sort_values().unique()
     if len(dates) == 0:
         return pd.Series([True], index=["__aggregate__"])
-    diffs = pd.Series(dates).diff().dt.days.dropna()
-    has_gap = bool((diffs > max_gap_days).any())
+    s = pd.Series(dates)
+    diffs = s.diff().dt.days
+    pre_2005 = s.shift(1) < _CALENDAR_MODERN_GAP_CUTOFF
+    allowed = pd.Series(max_gap_days, index=s.index)
+    allowed = allowed.where(
+        ~pre_2005, max(max_gap_days, _CALENDAR_PRE_2005_MAX_GAP_DAYS)
+    )
+    valid = diffs.notna()
+    has_gap = bool((diffs[valid] > allowed[valid]).any())
     return pd.Series([has_gap], index=["__aggregate__"])
 
 
@@ -606,11 +617,38 @@ def check_open_gap(
     return failed
 
 
-def check_volume_amount_match(df: pd.DataFrame, **_) -> pd.Series:
-    """K02：``volume > 0`` 与 ``amount > 0`` 须双向一致。"""
+def check_volume_amount_match(
+    df: pd.DataFrame, table: str | None = None, **_
+) -> pd.Series:
+    """K02：``volume > 0`` 与 ``amount > 0`` 须双向一致。
+
+    分钟线（每 bar 为 1 分钟截面）存在 1–99 股零股成交场景：数据商对 ``volume`` 按手
+    截断取整为 ``0`` 而保留 ``amount``，故允许 ``volume == 0`` 且
+    ``0 < amount <= max(OHLC) * 105``；其余情况（如 ``volume > 0`` 但 ``amount == 0``
+    或 ``amount`` 远超 1 手上限）及所有日频表仍严格要求双向一致。
+    """
     vol_pos = df["volume"] > 0
     amt_pos = df["amount"] > 0
-    return vol_pos != amt_pos
+    mismatch = vol_pos != amt_pos
+    is_minute = (
+        resolve_table_name(table) in {"cn_stock_bars_minute", "cn_etf_bars_minute"}
+        if table
+        else _dt_col(df) is not None
+    )
+    if not is_minute:
+        return mismatch
+    ohlc_cols = [c for c in ("open", "high", "low", "close") if c in df.columns]
+    if not ohlc_cols:
+        return mismatch
+    max_ohlc = df[ohlc_cols].apply(pd.to_numeric, errors="coerce").max(axis=1)
+    odd_lot_ok = (
+        (df["volume"] == 0)
+        & amt_pos
+        & max_ohlc.notna()
+        & (max_ohlc > 0)
+        & (df["amount"] <= max_ohlc * 105.0)
+    )
+    return mismatch & ~odd_lot_ok
 
 
 def check_suspend_consistency(df: pd.DataFrame, **_) -> pd.Series:
@@ -687,10 +725,20 @@ def check_industry_universe_match(df: pd.DataFrame, universe=None, **_) -> pd.Se
 
 
 def check_fund_vs_daily_tickers(
-    df: pd.DataFrame, daily_tickers=None, max_diff: int = 5, **_
+    df: pd.DataFrame,
+    daily_tickers=None,
+    max_diff: int = 5,
+    table: str | None = None,
+    **_,
 ) -> pd.Series:
-    """K11：基本面表与日线表标的集合对称差须 <= *max_diff*。"""
+    """K11：基本面表与日线表标的集合对称差须 <= *max_diff*。
+
+    当被检表本身是 ``cn_stock_bars_daily`` 且同日 ``cn_stock_fundamental`` 尚未入库
+    （``daily_tickers is None``）时跳过而非误报；其余表保持 fail-closed。
+    """
     if daily_tickers is None:
+        if table and resolve_table_name(table) == "cn_stock_bars_daily":
+            return pd.Series([False], index=["__aggregate__"])
         res = pd.Series([True], index=["__aggregate__"])
         res.attrs["sample_tickers"] = []
         res.attrs["sample_values"] = ["daily_tickers=None"]

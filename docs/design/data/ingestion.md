@@ -91,6 +91,7 @@ def should_cross_check(...) -> bool:   # hook：主源入库完成 + 备源 raw 
 - 新增数据源=Adapter + Normalizer + `source_priority.yaml` 加一行，能力边界同步记录至 [config/source_capabilities.yaml](../../../config/source_capabilities.yaml)
 - `source_priority.yaml` 与 `source_capabilities.yaml` 存放于 `config/`（git 追踪）
 - `TushareAdapter` 2000 积分扩展规划（`daily_basic` / `trade_cal` / `stock_basic` / `index_daily` / `fut_basic`）当前列为 TODO，见 [tushare_adapter.py](../../../data/adapters/tushare_adapter.py)
+- 跨源对比语义收敛：`cn_stock_daily_status` 双方均停牌（`is_suspend` 均为 True）时允许单边 `pre_close` 缺失且配置 `limit_pct` 口径豁免；QDC/AD 无涨跌幅限制日哨兵值（`up_limit >= 9999` / `PRICE_HIGH_LMT_RATE >= 10`）在 Normalizer 阶段统一屏蔽为 `NaN`；`cn_stock_fundamental` 等 `pe_pb` 类别字段中，亏损股（负值）与 `NaN` 的单边缺失视为等价（正值与 `NaN` 仍判不一致）。
 
 ### 已打通多源校验的表与实测边界（2026-11-13 ~ 2026-11-16）
 

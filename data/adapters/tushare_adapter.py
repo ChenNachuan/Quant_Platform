@@ -1,10 +1,14 @@
-"""Tushare 数据源适配器（A 股基础信息、日线行情、ETF 日线、估值基本面、日频风控状态与公司行动）。
+"""Tushare 数据源适配器（A 股基础信息、日线/指数行情、ETF 日线、交易日历、估值基本面、日频风控状态与公司行动）。
 
 协议要点：
-* 为 Pro API 请求内置瞬态网络/50x 指数退避重试（``1s / 2s / 4s``）。
+* 为 Pro API 请求内置瞬态网络/50x 指数退避重试（``1s / 2s / 4s``；分钟级限频自动长退避重试）。
 * ``stock_basic`` 汇总 ``L`` / ``D`` / ``P`` 状态去重。
+* ``trade_cal`` 支撑 ``cn_calendar`` 全历史交易日历校验。
+* ``index_daily`` 分页拉取支撑 ``cn_stock_index_bars_daily`` 三源多数投票校验。
 * ``daily_basic``（2000 积分无限频）支撑 ``cn_stock_fundamental`` 全历史校验。
 * ``fund_daily`` + ``fund_adj`` 支撑场内 ETF 日线行情与历史 K02 修复补缺。
+* ``fetch_stock_daily_range`` 支持按区间分页拉取 ``pro.daily`` 历史个股日线（配合 QDC 复权因子回补早期历史）。
+* ``fetch_corporate_actions_by_tickers`` 支持按退市股等指定标的列表批量拉取 ``pro.dividend`` 全历史公司行动。
 * 严格禁用限频极严的 ``adj_factor``（批量历史）与 ``stk_mins``。
 """
 
@@ -13,9 +17,9 @@ from __future__ import annotations
 import logging
 import os
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pandas as pd
 
@@ -37,7 +41,15 @@ _TRANSIENT_TOKENS = (
     "504",
     "429",
     "temporarily unavailable",
+    "每分钟最多访问",
+    "抱歉",
+    "rate limit",
 )
+
+_CALENDAR_EPOCH = date(1990, 12, 19)
+_CALENDAR_CHUNK_YEARS = 20
+_INDEX_PAGE_LIMIT = 10_000
+_STOCK_DAILY_PAGE_LIMIT = 6_000
 
 
 def _read_tushare_secrets(secrets_path: str | Path) -> dict[str, str]:
@@ -52,13 +64,15 @@ def _read_tushare_secrets(secrets_path: str | Path) -> dict[str, str]:
 
 
 class TushareAdapter(SourceAdapter):
-    """通过 Tushare Pro API 拉取 A 股基础档案、行情、ETF 日线与估值数据。"""
+    """通过 Tushare Pro API 拉取 A 股基础档案、行情、指数、日历、ETF 日线与估值数据。"""
 
     requests_per_second = 5.0
 
     _SUPPORTED_DATASETS = [
         "stock",
         "etf",
+        "index",
+        "calendar",
         "stock_basic",
         "fundamental",
         "daily_status",
@@ -87,7 +101,7 @@ class TushareAdapter(SourceAdapter):
 
     @staticmethod
     def _call_with_retry(fn, *args: Any, max_retries: int = 3, **kwargs: Any):
-        """对瞬态网络抖动或 50x 错误执行指数退避重试。"""
+        """对瞬态网络抖动、50x 错误或分钟级频控执行退避重试。"""
         for attempt in range(max_retries + 1):
             try:
                 return fn(*args, **kwargs)
@@ -98,7 +112,8 @@ class TushareAdapter(SourceAdapter):
                 ) or any(tok in msg for tok in _TRANSIENT_TOKENS)
                 if not is_transient or attempt == max_retries:
                     raise
-                wait = float(2**attempt)
+                is_rate_limit = ("每分钟" in str(exc)) or ("rate limit" in msg)
+                wait = float(15 * (attempt + 1)) if is_rate_limit else float(2**attempt)
                 logger.warning(
                     "tushare transient error (attempt %d/%d): %s — retrying in %.1fs",
                     attempt + 1,
@@ -129,6 +144,10 @@ class TushareAdapter(SourceAdapter):
         elif dataset == "etf":
             df = self._call_with_retry(pro.fund_daily, trade_date=date_str)
             df = self._enrich_etf_daily(pro, df, date_str)
+        elif dataset == "index":
+            df = self._fetch_index_daily(pro, date_str)
+        elif dataset == "calendar":
+            df = self._fetch_calendar(pro, trade_date)
         elif dataset == "stock_basic":
             df = self._fetch_stock_basic(pro)
         elif dataset == "fundamental":
@@ -159,6 +178,145 @@ class TushareAdapter(SourceAdapter):
             row_count=len(df),
             watermark=date_str,
         )
+
+    def fetch_stock_daily_range(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        sleep_seconds: float = 0.0,
+        chunk_days: int = 30,
+        page_limit: int = _STOCK_DAILY_PAGE_LIMIT,
+    ) -> pd.DataFrame:
+        """按日期窗口分页拉取 Tushare ``pro.daily`` 全量个股日线原始记录。"""
+        if start_date > end_date:
+            raise ValueError(f"start_date {start_date} > end_date {end_date}")
+        if chunk_days < 1 or page_limit < 1:
+            raise ValueError("chunk_days and page_limit must be positive")
+
+        import tushare as ts
+
+        pro = ts.pro_api(self._resolve_token())
+        frames: list[pd.DataFrame] = []
+        cur_start = start_date
+        while cur_start <= end_date:
+            cur_end = min(end_date, cur_start + timedelta(days=chunk_days - 1))
+            s_str = cur_start.strftime("%Y%m%d")
+            e_str = cur_end.strftime("%Y%m%d")
+            offset = 0
+            while True:
+                part = self._call_with_retry(
+                    pro.daily,
+                    start_date=s_str,
+                    end_date=e_str,
+                    limit=page_limit,
+                    offset=offset,
+                )
+                if not isinstance(part, pd.DataFrame) or part.empty:
+                    break
+                frames.append(part)
+                if len(part) < page_limit:
+                    break
+                offset += page_limit
+                if sleep_seconds > 0:
+                    time.sleep(sleep_seconds)
+            cur_start = cur_end + timedelta(days=1)
+            if cur_start <= end_date and sleep_seconds > 0:
+                time.sleep(sleep_seconds)
+
+        if not frames:
+            return pd.DataFrame()
+        merged = pd.concat(frames, ignore_index=True)
+        dedup_cols = [c for c in ("ts_code", "trade_date") if c in merged.columns]
+        if dedup_cols:
+            merged = merged.drop_duplicates(subset=dedup_cols, keep="first")
+            sort_cols = [c for c in ("trade_date", "ts_code") if c in merged.columns]
+            if sort_cols:
+                merged = merged.sort_values(sort_cols, kind="mergesort")
+        return merged.reset_index(drop=True)
+
+    def fetch_corporate_actions_by_tickers(
+        self,
+        tickers: Sequence[str],
+        *,
+        sleep_seconds: float = 0.0,
+    ) -> pd.DataFrame:
+        """按标的代码逐只拉取 Tushare ``pro.dividend`` 全历史原始记录。"""
+        import tushare as ts
+
+        unique_tickers: list[str] = []
+        seen: set[str] = set()
+        for raw in tickers:
+            t = str(raw).strip()
+            if t and t not in seen:
+                seen.add(t)
+                unique_tickers.append(t)
+        if not unique_tickers:
+            return pd.DataFrame()
+
+        pro = ts.pro_api(self._resolve_token())
+        frames: list[pd.DataFrame] = []
+        for idx, ticker in enumerate(unique_tickers):
+            if idx > 0 and sleep_seconds > 0:
+                time.sleep(sleep_seconds)
+            part = self._call_with_retry(pro.dividend, ts_code=ticker)
+            if isinstance(part, pd.DataFrame) and not part.empty:
+                frames.append(part)
+        if not frames:
+            return pd.DataFrame()
+        return pd.concat(frames, ignore_index=True)
+
+    def _fetch_calendar(self, pro, trade_date: date) -> pd.DataFrame:
+        end_date = date(max(trade_date.year + 1, date.today().year + 1), 12, 31)
+        frames: list[pd.DataFrame] = []
+        cur_start = _CALENDAR_EPOCH
+        while cur_start <= end_date:
+            chunk_end_year = min(
+                end_date.year, cur_start.year + _CALENDAR_CHUNK_YEARS - 1
+            )
+            chunk_end = min(end_date, date(chunk_end_year, 12, 31))
+            part = self._call_with_retry(
+                pro.trade_cal,
+                exchange="SSE",
+                is_open="1",
+                start_date=cur_start.strftime("%Y%m%d"),
+                end_date=chunk_end.strftime("%Y%m%d"),
+            )
+            if isinstance(part, pd.DataFrame) and not part.empty:
+                frames.append(part)
+            if chunk_end >= end_date:
+                break
+            cur_start = date(chunk_end.year + 1, 1, 1)
+        if not frames:
+            return pd.DataFrame()
+        merged = pd.concat(frames, ignore_index=True)
+        if "cal_date" in merged.columns:
+            merged = merged.drop_duplicates(subset=["cal_date"]).sort_values("cal_date")
+        return merged.reset_index(drop=True)
+
+    def _fetch_index_daily(self, pro, date_str: str) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        offset = 0
+        while True:
+            part = self._call_with_retry(
+                pro.index_daily,
+                trade_date=date_str,
+                limit=_INDEX_PAGE_LIMIT,
+                offset=offset,
+            )
+            if not isinstance(part, pd.DataFrame) or part.empty:
+                break
+            frames.append(part)
+            if len(part) < _INDEX_PAGE_LIMIT:
+                break
+            offset += _INDEX_PAGE_LIMIT
+        if not frames:
+            return pd.DataFrame()
+        merged = pd.concat(frames, ignore_index=True)
+        dedup_cols = [c for c in ("ts_code", "trade_date") if c in merged.columns]
+        if dedup_cols:
+            merged = merged.drop_duplicates(subset=dedup_cols, keep="first")
+        return merged.reset_index(drop=True)
 
     def _fetch_stock_basic(self, pro) -> pd.DataFrame:
         fields = (
