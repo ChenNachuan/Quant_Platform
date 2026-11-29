@@ -1354,3 +1354,105 @@ class TestDailyStatusAndFundamentalCrossCheckFixes:
             primary_real, backup_real, "cn_stock_bars_daily", TRADE_DATE
         )
         assert set(res_cmp.mismatched_fields) == {"adjfactor"}
+
+
+class TestBseOldCodeCrossCheckAlignment:
+    def test_minute_cross_check_aligns_ad_bse_old_code_via_data_root(self, tmp_path):
+        import json
+
+        from data.ingestion import cross_check_path
+        from data.raw import save_raw
+
+        trade_day = date(2025, 7, 2)
+        sb_path = tmp_path / "asset" / "cn_stock_basic" / "stock_basic.parquet"
+        sb_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"ticker": ["920017.BJ"], "old_code": ["430017.BJ"]}).to_parquet(
+            sb_path, index=False
+        )
+
+        primary_df = pd.DataFrame(
+            {
+                "ticker": ["920017.BJ"],
+                "trade_date": [trade_day],
+                "datetime": [datetime(2025, 7, 2, 9, 31)],
+                "open": [10.0],
+                "high": [10.2],
+                "low": [9.9],
+                "close": [10.1],
+                "volume": [1000],
+                "amount": [10100.0],
+            }
+        )
+        ad_raw = pd.DataFrame(
+            {
+                "code": ["430017.BJ"],
+                "kline_time": ["2025-07-02 09:31:00"],
+                "open": [10.0],
+                "high": [10.2],
+                "low": [9.9],
+                "close": [10.1],
+                "volume": [1000],
+                "amount": [10100.0],
+            }
+        )
+        save_raw(ad_raw, "amazingdata", "cn_stock_bars_minute", trade_day, tmp_path)
+
+        levels = run_cross_check_for_date(
+            "cn_stock_bars_minute",
+            trade_day,
+            primary_df=primary_df,
+            data_root=tmp_path,
+            sources=["amazingdata"],
+        )
+        assert levels == {"amazingdata": "silent"}
+        payload = json.loads(
+            cross_check_path("cn_stock_bars_minute", trade_day, tmp_path).read_text(
+                encoding="utf-8"
+            )
+        )
+        cmp = payload["comparisons"]["amazingdata"]
+        assert cmp["matched_rows"] == 1
+        assert cmp["missing_in_primary"] == 0
+        assert cmp["missing_in_secondary"] == 0
+
+    def test_minute_cross_check_exempts_star_volume_before_2026_07_only(self):
+        pre_day = date(2025, 9, 25)
+        post_day = date(2026, 7, 1)
+        df_a = pd.DataFrame(
+            {
+                "ticker": ["688466.SH", "000001.SZ"],
+                "trade_date": [pre_day, pre_day],
+                "datetime": [datetime(2025, 9, 25, 9, 31)] * 2,
+                "volume": [818600, 100000],
+                "amount": [17283330.0, 1100000.0],
+            }
+        )
+        df_b = df_a.copy()
+        df_b.loc[0, "volume"] = 832774  # QDC 整百向下截断导致约 1.7% volume 差
+
+        res_pre = cross_source_check_aggregate(
+            df_a, df_b, "cn_stock_bars_minute", pre_day, secondary_source="amazingdata"
+        )
+        assert res_pre.mismatched_fields == {}
+
+        # 同日科创板 amount 若超差仍必须报出
+        df_b_amt = df_b.copy()
+        df_b_amt.loc[0, "amount"] = 18000000.0
+        res_amt = cross_source_check_aggregate(
+            df_a,
+            df_b_amt,
+            "cn_stock_bars_minute",
+            pre_day,
+            secondary_source="amazingdata",
+        )
+        assert set(res_amt.mismatched_fields) == {"amount"}
+
+        # 2026-07-01 起不再豁免 688*.SH volume
+        res_post = cross_source_check_aggregate(
+            df_a.assign(trade_date=post_day),
+            df_b.assign(trade_date=post_day),
+            "cn_stock_bars_minute",
+            post_day,
+            secondary_source="amazingdata",
+        )
+        assert set(res_post.mismatched_fields) == {"volume"}

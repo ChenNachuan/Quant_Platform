@@ -201,6 +201,9 @@ cross_check:
     cn_stock_index_bars_daily: [".TI"]
   # 显式口径豁免：已知跨源统计口径差异字段不计入不一致
   exemptions:
+    cn_stock_bars_minute:
+      "2012-01-01..2026-06-30":
+        "688*.SH": [volume]   # QDC 2026-07 前分钟线按每分钟整百股向下截断，科创板 200+1 零股累积偏少；amount 仍全量比对，2026-07 起 QDC 已改四舍五入不再豁免
     cn_stock_daily_status:
       "*": [limit_pct]        # QDC 按真实涨跌停价/昨收折算(含分位四舍五入与新股), AD PRICE_HIGH_LMT_RATE 为静态板率(且偶见口径滞后)
     cn_etf_bars_daily:

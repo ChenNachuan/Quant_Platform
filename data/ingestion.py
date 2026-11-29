@@ -27,7 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
-from core.config import DATA_ROOT
+from core.config import DATA_ROOT, use_data_root
 from data.raw import raw_path
 from data.storage_ops import (
     DiskFullError,
@@ -1739,7 +1739,8 @@ def _backfill_missing_tickers_for_stock_daily(
         if gap_raw is None or gap_raw.empty:
             continue
         try:
-            gap_norm = get_normalizer(gap_src)("stock", gap_raw)
+            with use_data_root(data_root):
+                gap_norm = get_normalizer(gap_src)("stock", gap_raw)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "skipping stock daily gap-fill from %r on %s: %s",
@@ -1825,7 +1826,8 @@ def _apply_field_overrides(
 
         need_local_adj_mask = pd.Series(True, index=out.index, dtype=bool)
         if ov_raw is not None:
-            ov_norm = get_normalizer(ov_src)(norm_dataset, ov_raw)
+            with use_data_root(data_root):
+                ov_norm = get_normalizer(ov_src)(norm_dataset, ov_raw)
             raw_has_qdc_adj = any(
                 c in ov_raw.columns for c in ("hfq_factor", "adj_factor", "adjfactor")
             )
@@ -2028,7 +2030,8 @@ def _repair_stock_k02_from_local_raw(
         if bak_raw is None or bak_raw.empty:
             continue
         try:
-            bak_norm = get_normalizer(bak_src)("stock", bak_raw)
+            with use_data_root(data_root):
+                bak_norm = get_normalizer(bak_src)("stock", bak_raw)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "skipping stock K02 amount repair from %r on %s: %s",
@@ -2200,7 +2203,8 @@ def run_cross_check_for_date(
             raw, _ = _obtain_raw(
                 src, canonical, trade_date, data_root=data_root, from_raw=False
             )
-        return get_normalizer(src)(norm_dataset, raw)
+        with use_data_root(data_root):
+            return get_normalizer(src)(norm_dataset, raw)
 
     unavailable_errors: tuple[type[Exception], ...] = (
         (FileNotFoundError, ValueError, ModuleNotFoundError, RuntimeError, OSError)
@@ -2344,7 +2348,8 @@ def ingest_table(
             raw_df, wm = _obtain_raw(
                 src, canonical, trade_date, data_root=data_root, from_raw=from_raw
             )
-            norm_df = get_normalizer(src)(norm_dataset, raw_df)
+            with use_data_root(data_root):
+                norm_df = get_normalizer(src)(norm_dataset, raw_df)
             if canonical == "cn_stock_bars_daily":
                 norm_df = _backfill_missing_tickers_for_stock_daily(
                     norm_df, src, trade_date, data_root=data_root

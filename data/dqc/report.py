@@ -21,7 +21,7 @@ from typing import Any, Sequence
 import pandas as pd
 import pyarrow.parquet as pq
 
-from core.config import DATA_ROOT
+from core.config import DATA_ROOT, use_data_root
 from data.dqc.severity import severity_config_for
 from data.quarantine import QUARANTINE_ROOT
 from data.storage_ops import (
@@ -922,7 +922,8 @@ def reingest(
         )
         return 1
     save_raw(raw_df, source, table, trade_date, data_root)
-    df = get_normalizer(source)(table, raw_df)
+    with use_data_root(data_root):
+        df = get_normalizer(source)(table, raw_df)
     ref = build_reference_overrides(data_root, table, trade_date)
     ref.update(overrides or {})
     dqc_group = TABLE_TO_DQC_GROUP.get(table, table)
@@ -966,7 +967,8 @@ def revalidate(
         if raw is None:
             skipped += 1
         else:
-            df = normalize(table, raw)
+            with use_data_root(data_root):
+                df = normalize(table, raw)
             ref = build_reference_overrides(data_root, table, day)
             ref.update(overrides or {})
             evaluation = evaluate_batch(df, day, dqc_group, overrides=ref)

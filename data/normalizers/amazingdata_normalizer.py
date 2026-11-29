@@ -14,10 +14,15 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
 from core.asset_rules import validate_equity_ticker, validate_stock_ticker
+from core.config import get_data_root
 from data.normalizers import (
     SOURCE_COLUMN_MAP,
     _coerce_and_finalize_bars,
@@ -29,7 +34,7 @@ from data.normalizers import (
     _safe_date_series,
 )
 
-__all__ = ["normalize"]
+__all__ = ["normalize", "load_bse_old_code_map"]
 
 _SUPPORTED_DATASETS = frozenset(
     {
@@ -98,6 +103,78 @@ def _clean_old_code(value: object) -> str | None:
     return text
 
 
+def _qualify_prefix_or_keep(value: object) -> str:
+    text = str(value).strip()
+    if "." in text:
+        return text
+    try:
+        return _qualify_prefix_ticker(text)
+    except ValueError:
+        return text
+
+
+_BSE_OLD_CODE_CACHE: dict[Path, tuple[int, int, dict[str, str]]] = {}
+
+
+def load_bse_old_code_map(
+    data_root: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """从 ``asset/cn_stock_basic/stock_basic.parquet`` 读取北交所 ``old_code -> ticker`` 映射。
+
+    文件缺失或无 ``old_code`` 列时返回空字典；按文件 ``(mtime_ns, size)`` 缓存。
+    """
+    root = Path(data_root) if data_root is not None else get_data_root()
+    sb_path = root / "asset" / "cn_stock_basic" / "stock_basic.parquet"
+    try:
+        st = sb_path.stat()
+    except OSError:
+        return {}
+
+    resolved = sb_path.resolve()
+    cached = _BSE_OLD_CODE_CACHE.get(resolved)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return dict(cached[2])
+
+    try:
+        import pyarrow.parquet as pq
+
+        schema_names = set(pq.read_schema(sb_path).names)
+        if not {"ticker", "old_code"} <= schema_names:
+            mapping: dict[str, str] = {}
+        else:
+            sb_df = pd.read_parquet(sb_path, columns=["ticker", "old_code"])
+            mapping = {}
+            valid = sb_df[sb_df["old_code"].notna() & sb_df["ticker"].notna()]
+            for ticker_val, old_val in zip(valid["ticker"], valid["old_code"]):
+                old_code = _clean_old_code(old_val)
+                canonical = _clean_old_code(ticker_val)
+                if old_code and canonical and old_code != canonical:
+                    mapping[old_code] = canonical
+    except Exception:  # noqa: BLE001
+        return {}
+
+    _BSE_OLD_CODE_CACHE[resolved] = (st.st_mtime_ns, st.st_size, mapping)
+    return dict(mapping)
+
+
+def _remap_bse_old_codes(
+    tickers: pd.Series,
+    old_code_map: Mapping[str, str] | None,
+) -> tuple[pd.Series, bool]:
+    """将北交所平移旧码（如 ``430017.BJ``）映射为规范 ``920xxx.BJ`` 代码。"""
+    if tickers.empty or not old_code_map:
+        return tickers, False
+
+    str_tickers = tickers.astype(str)
+    unique_codes = str_tickers.unique()
+    hits = {code: old_code_map[code] for code in unique_codes if code in old_code_map}
+    if not hits:
+        return tickers, False
+
+    full_map = {code: hits.get(code, code) for code in unique_codes}
+    return str_tickers.map(full_map), True
+
+
 def _flag_to_bool(series: pd.Series) -> pd.Series:
     def _conv(val: object) -> bool:
         if val is None or (isinstance(val, float) and pd.isna(val)):
@@ -110,7 +187,12 @@ def _flag_to_bool(series: pd.Series) -> pd.Series:
     return series.map(_conv).astype(bool)
 
 
-def _normalize_stock_minute(raw_df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_stock_minute(
+    raw_df: pd.DataFrame,
+    *,
+    old_code_map: Mapping[str, str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+) -> pd.DataFrame:
     if raw_df.empty:
         return _coerce_and_finalize_minute_bars(pd.DataFrame())
 
@@ -126,6 +208,11 @@ def _normalize_stock_minute(raw_df: pd.DataFrame) -> pd.DataFrame:
         df = df.rename(columns={"trade_time": "datetime"})
 
     df["ticker"] = df["ticker"].astype(str).map(_qualify_prefix_ticker)
+    resolved_map = (
+        old_code_map if old_code_map is not None else load_bse_old_code_map(data_root)
+    )
+    if resolved_map:
+        df["ticker"], _ = _remap_bse_old_codes(df["ticker"], resolved_map)
     df = df[df["ticker"].map(validate_equity_ticker)].copy()
     return _coerce_and_finalize_minute_bars(df)
 
@@ -200,7 +287,12 @@ def _normalize_stock_basic(raw_df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _normalize_daily_status(raw_df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_daily_status(
+    raw_df: pd.DataFrame,
+    *,
+    old_code_map: Mapping[str, str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+) -> pd.DataFrame:
     if raw_df.empty:
         out = pd.DataFrame(columns=_DAILY_STATUS_COLUMNS)
         for bc in (
@@ -226,6 +318,11 @@ def _normalize_daily_status(raw_df: pd.DataFrame) -> pd.DataFrame:
         df = df.rename(columns={"TRADE_DATE": "trade_date"})
 
     df["ticker"] = df["ticker"].astype(str).map(_qualify_prefix_ticker)
+    resolved_map = (
+        old_code_map if old_code_map is not None else load_bse_old_code_map(data_root)
+    )
+    if resolved_map:
+        df["ticker"], _ = _remap_bse_old_codes(df["ticker"], resolved_map)
     df = df[df["ticker"].map(validate_stock_ticker)].copy()
     df["trade_date"] = _safe_date_series(df["trade_date"])
     df = df[df["trade_date"].notna()].copy()
@@ -332,7 +429,12 @@ def _normalize_daily_status(raw_df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_corporate_actions(
+    raw_df: pd.DataFrame,
+    *,
+    old_code_map: Mapping[str, str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+) -> pd.DataFrame:
     if raw_df.empty:
         return _finalize_corporate_actions(pd.DataFrame())
 
@@ -343,6 +445,11 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
             break
 
     df["ticker"] = df["ticker"].astype(str).map(_qualify_prefix_ticker)
+    resolved_map = (
+        old_code_map if old_code_map is not None else load_bse_old_code_map(data_root)
+    )
+    if resolved_map:
+        df["ticker"], _ = _remap_bse_old_codes(df["ticker"], resolved_map)
     df = df[df["ticker"].map(validate_equity_ticker)].copy()
     if df.empty:
         return _finalize_corporate_actions(pd.DataFrame())
@@ -502,20 +609,32 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
     return _finalize_corporate_actions(pd.concat(parts, ignore_index=True))
 
 
-def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
+def normalize(
+    dataset: str,
+    raw_df: pd.DataFrame,
+    *,
+    old_code_map: Mapping[str, str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+) -> pd.DataFrame:
     """将 AmazingData 原始 DataFrame 转换为平台统一格式。"""
     if dataset not in _SUPPORTED_DATASETS:
         raise ValueError(f"unsupported dataset: {dataset!r}")
     if dataset == "calendar":
         return _normalize_calendar_frame(raw_df, ("trade_date", "cal_date"))
     if dataset == "stock_minute":
-        return _normalize_stock_minute(raw_df)
+        return _normalize_stock_minute(
+            raw_df, old_code_map=old_code_map, data_root=data_root
+        )
     if dataset == "stock_basic":
         return _normalize_stock_basic(raw_df)
     if dataset == "daily_status":
-        return _normalize_daily_status(raw_df)
+        return _normalize_daily_status(
+            raw_df, old_code_map=old_code_map, data_root=data_root
+        )
     if dataset == "corporate_actions":
-        return _normalize_corporate_actions(raw_df)
+        return _normalize_corporate_actions(
+            raw_df, old_code_map=old_code_map, data_root=data_root
+        )
 
     # 重命名前合并两列复权因子，避免列名冲突；以 NAV_ADJ_FACTOR 为准
     df = raw_df.copy()
@@ -531,6 +650,20 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
 
     if "trade_date" in df.columns:
         df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.date
+
+    if dataset == "stock" and "ticker" in df.columns and not df.empty:
+        resolved_map = (
+            old_code_map
+            if old_code_map is not None
+            else load_bse_old_code_map(data_root)
+        )
+        if resolved_map:
+            df["ticker"] = df["ticker"].astype(str).map(_qualify_prefix_or_keep)
+            df["ticker"], changed = _remap_bse_old_codes(df["ticker"], resolved_map)
+            if changed:
+                dedup_cols = [c for c in ("ticker", "trade_date") if c in df.columns]
+                if dedup_cols:
+                    df = df.drop_duplicates(subset=dedup_cols, keep="last")
 
     if "volume" in df.columns:
         df["volume"] = pd.to_numeric(df["volume"], errors="coerce")

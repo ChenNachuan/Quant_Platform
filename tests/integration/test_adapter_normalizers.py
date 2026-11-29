@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 import requests
 
+from core.config import use_data_root
 from data.adapters import get_adapter
 from data.normalizers import (
     SOURCE_COLUMN_MAP,
@@ -398,3 +399,135 @@ class TestAdapterRawNormalizeRoundTrip:
             assert norm["amount"].iloc[0] == pytest.approx(75500000.0)
         finally:
             adapter.close()
+
+
+class TestAmazingdataBseOldCodeMapping:
+    @staticmethod
+    def _write_stock_basic(tmp_path) -> None:
+        sb_path = tmp_path / "asset" / "cn_stock_basic" / "stock_basic.parquet"
+        sb_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "ticker": ["920017.BJ", "920000.BJ", "920001.BJ", "000001.SZ"],
+                "old_code": ["430017.BJ", "832000.BJ", "873001.BJ", None],
+            }
+        ).to_parquet(sb_path, index=False)
+
+    def test_stock_minute_remaps_old_codes_and_dedups_collisions(self, tmp_path):
+        self._write_stock_basic(tmp_path)
+        fn = get_normalizer("amazingdata")
+        raw = pd.DataFrame(
+            {
+                "code": ["430017.BJ", "920017.BJ", "832000", "873001.BJ", "000001.SZ"],
+                "kline_time": [
+                    "2025-07-02 09:31:00",
+                    "2025-07-02 09:31:00",
+                    "2025-07-02 09:31:00",
+                    "2025-07-02 09:31:00",
+                    "2025-07-02 09:31:00",
+                ],
+                "open": [10.0, 10.0, 12.0, 15.0, 11.0],
+                "high": [10.2, 10.2, 12.2, 15.2, 11.2],
+                "low": [9.9, 9.9, 11.9, 14.9, 10.9],
+                "close": [10.1, 10.1, 12.1, 15.1, 11.1],
+                "volume": [1000, 1000, 2000, 3000, 4000],
+                "amount": [10100.0, 10100.0, 24200.0, 45300.0, 44400.0],
+            }
+        )
+        with use_data_root(tmp_path):
+            out = fn("stock_minute", raw)
+        assert out["ticker"].tolist() == [
+            "000001.SZ",
+            "920000.BJ",
+            "920001.BJ",
+            "920017.BJ",
+        ]
+        assert len(out) == 4
+
+    def test_stock_daily_status_and_corporate_actions_remap_bse_old_codes(
+        self, tmp_path
+    ):
+        self._write_stock_basic(tmp_path)
+        fn = get_normalizer("amazingdata")
+        stock_raw = pd.DataFrame(
+            {
+                "code": ["430017.BJ", "920017.BJ", "000001.SZ"],
+                "kline_time": ["2025-07-02", "2025-07-02", "2025-07-02"],
+                "open": [10.0, 10.0, 11.0],
+                "high": [10.5, 10.5, 11.5],
+                "low": [9.8, 9.8, 10.8],
+                "close": [10.2, 10.2, 11.2],
+                "volume": [10000, 10000, 50000],
+                "amount": [102000.0, 102000.0, 560000.0],
+            }
+        )
+        ds_raw = pd.DataFrame(
+            {
+                "MARKET_CODE": ["832000.BJ"],
+                "TRADE_DATE": ["2025-07-02"],
+                "PRECLOSE": [12.0],
+                "HIGH_LIMITED": [15.6],
+                "LOW_LIMITED": [8.4],
+                "IS_ST_SEC": ["0"],
+                "IS_SUSP_SEC": ["0"],
+                "IS_XR_SEC": ["0"],
+            }
+        )
+        ca_raw = pd.DataFrame(
+            {
+                "MARKET_CODE": ["873001.BJ"],
+                "EX_DATE": ["2025-07-02"],
+                "_action_kind": ["dividend"],
+                "DVD_PER_SHARE_PRE_TAX_CASH": [0.25],
+                "DVD_PER_SHARE_STK": [0.0],
+                "DIV_BONUSRATE": [0.0],
+                "DIV_CONVERSEDRATE": [0.0],
+                "PRICE": [np.nan],
+                "RATIO": [np.nan],
+                "DIV_PROGRESS": ["3"],
+            }
+        )
+        with use_data_root(tmp_path):
+            stock_out = fn("stock", stock_raw)
+            ds_out = fn("daily_status", ds_raw)
+            ca_out = fn("corporate_actions", ca_raw)
+
+        assert stock_out["ticker"].tolist() == ["920017.BJ", "000001.SZ"]
+        assert ds_out["ticker"].tolist() == ["920000.BJ"]
+        assert ca_out["ticker"].tolist() == ["920001.BJ"]
+
+    def test_stock_basic_not_remapped_and_missing_mapping_isolated(self, tmp_path):
+        self._write_stock_basic(tmp_path)
+        fn = get_normalizer("amazingdata")
+        sb_raw = pd.DataFrame(
+            {
+                "MARKET_CODE": ["920017.BJ"],
+                "SECURITY_NAME": ["星昊医药"],
+                "LISTPLATE_NAME": ["北交所"],
+                "LISTDATE": ["2023-05-31"],
+                "IS_LISTED": [1],
+                "OLD_CODE": ["430017.BJ"],
+            }
+        )
+        minute_raw = pd.DataFrame(
+            {
+                "code": ["430047.BJ"],
+                "kline_time": ["2025-07-02 09:31:00"],
+                "open": [10.0],
+                "high": [10.2],
+                "low": [9.9],
+                "close": [10.1],
+                "volume": [1000],
+                "amount": [10100.0],
+            }
+        )
+        empty_root = tmp_path / "empty_root"
+        empty_root.mkdir()
+        with use_data_root(tmp_path):
+            sb_out = fn("stock_basic", sb_raw)
+        with use_data_root(empty_root):
+            minute_out = fn("stock_minute", minute_raw)
+
+        assert sb_out["ticker"].tolist() == ["920017.BJ"]
+        assert sb_out["old_code"].tolist() == ["430017.BJ"]
+        assert minute_out["ticker"].tolist() == ["430047.BJ"]
