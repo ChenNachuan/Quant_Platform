@@ -929,6 +929,93 @@ CN_STOCK_TICK_L2_SCHEMA = _table(
     unique=["ticker", "trade_date", "seq"],
 )
 
+CN_STOCK_ORDERFLOW_EVENTS_SCHEMA = _table(
+    {
+        "ticker": Column(str, checks=_stock_ticker_check, nullable=False),
+        "trade_date": _date_column(),
+        "timestamp": Column(int, checks=Check.ge(0), nullable=False),
+        "seq": Column(int, checks=Check.ge(0), nullable=False),
+        "order_id": Column(int, checks=Check.ge(0), nullable=False),
+        "price": Column(int, checks=_non_negative_checks, nullable=False),
+        "volume": Column(int, checks=Check.gt(0), nullable=False),
+        "event_type": Column(
+            int,
+            checks=Check.isin([1, 2, 3, 4], name="orderflow_event_type"),
+            nullable=False,
+        ),
+        "side": Column(
+            int,
+            checks=Check.isin([-1, 0, 1], name="orderflow_side"),
+            nullable=False,
+        ),
+        "quality_flag": _quality_flag_column(),
+    },
+    unique=["ticker", "trade_date", "seq", "order_id", "event_type", "side"],
+)
+
+_orderflow_snapshot_book: dict[str, Column] = {}
+for _lvl in range(1, 11):
+    _orderflow_snapshot_book[f"bid_price_{_lvl}"] = Column(
+        int, checks=_non_negative_checks, nullable=False
+    )
+    _orderflow_snapshot_book[f"bid_volume_{_lvl}"] = Column(
+        int, checks=_non_negative_checks, nullable=False
+    )
+    _orderflow_snapshot_book[f"ask_price_{_lvl}"] = Column(
+        int, checks=_non_negative_checks, nullable=False
+    )
+    _orderflow_snapshot_book[f"ask_volume_{_lvl}"] = Column(
+        int, checks=_non_negative_checks, nullable=False
+    )
+
+CN_STOCK_ORDERFLOW_SNAPSHOTS_SCHEMA = _table(
+    {
+        "ticker": Column(str, checks=_stock_ticker_check, nullable=False),
+        "trade_date": _date_column(),
+        "timestamp": Column(int, checks=Check.ge(0), nullable=False),
+        "last_price": Column(int, checks=_non_negative_checks, nullable=False),
+        **_orderflow_snapshot_book,
+        "quality_flag": _quality_flag_column(),
+    },
+    unique=["ticker", "trade_date", "timestamp"],
+)
+
+CN_ETF_ORDERFLOW_EVENTS_SCHEMA = _table(
+    {
+        "ticker": Column(str, checks=_etf_ticker_check, nullable=False),
+        "trade_date": _date_column(),
+        "timestamp": Column(int, checks=Check.ge(0), nullable=False),
+        "seq": Column(int, checks=Check.ge(0), nullable=False),
+        "order_id": Column(int, checks=Check.ge(0), nullable=False),
+        "price": Column(int, checks=_non_negative_checks, nullable=False),
+        "volume": Column(int, checks=Check.gt(0), nullable=False),
+        "event_type": Column(
+            int,
+            checks=Check.isin([1, 2, 3, 4], name="orderflow_event_type"),
+            nullable=False,
+        ),
+        "side": Column(
+            int,
+            checks=Check.isin([-1, 0, 1], name="orderflow_side"),
+            nullable=False,
+        ),
+        "quality_flag": _quality_flag_column(),
+    },
+    unique=["ticker", "trade_date", "seq", "order_id", "event_type", "side"],
+)
+
+CN_ETF_ORDERFLOW_SNAPSHOTS_SCHEMA = _table(
+    {
+        "ticker": Column(str, checks=_etf_ticker_check, nullable=False),
+        "trade_date": _date_column(),
+        "timestamp": Column(int, checks=Check.ge(0), nullable=False),
+        "last_price": Column(int, checks=_non_negative_checks, nullable=False),
+        **_orderflow_snapshot_book,
+        "quality_flag": _quality_flag_column(),
+    },
+    unique=["ticker", "trade_date", "timestamp"],
+)
+
 # --- 8. 独立 ETF 域 (5 张，不含 cn_etf_pcf) ---
 CN_ETF_BASIC_SCHEMA = _table(
     {
@@ -1285,15 +1372,19 @@ PARTITION_PATHS: dict[str, str] = _AliasedDict(
         "cn_stock_holder_trade": "asset/cn_stock_holder_trade/{year}.parquet",
         "cn_stock_pledge": "asset/cn_stock_pledge/{year}.parquet",
         "cn_stock_research_visits": "asset/cn_stock_research_visits/{year}.parquet",
-        # 股票逐笔与 L2 盘口 (2)
+        # 股票逐笔与 L2 盘口 (4)
         "cn_stock_tick": "asset/cn_stock_tick/{date}.parquet",
         "cn_stock_tick_l2": "asset/cn_stock_tick_l2/{date}.parquet",
-        # 独立 ETF 域 (5)
+        "cn_stock_orderflow_events": "asset/cn_stock_orderflow_events/{date}.parquet",
+        "cn_stock_orderflow_snapshots": "asset/cn_stock_orderflow_snapshots/{date}.parquet",
+        # 独立 ETF 域 (7)
         "cn_etf_basic": "asset/cn_etf_basic/etf_basic.parquet",
         "cn_etf_bars_daily": "asset/cn_etf_bars_daily/{date}.parquet",
         "cn_etf_bars_minute": "asset/cn_etf_bars_minute/{date}.parquet",
         "cn_etf_fundamental": "asset/cn_etf_fundamental/{month}.parquet",
         "cn_etf_tick": "asset/cn_etf_tick/{date}.parquet",
+        "cn_etf_orderflow_events": "asset/cn_etf_orderflow_events/{date}.parquet",
+        "cn_etf_orderflow_snapshots": "asset/cn_etf_orderflow_snapshots/{date}.parquet",
         # 场外与上市公募基金 (5)
         "cn_fund_basic": "asset/cn_fund_basic/fund_basic.parquet",
         "cn_fund_managers": "asset/cn_fund_managers/managers.parquet",
@@ -1348,11 +1439,15 @@ TABLE_FAMILY: dict[str, str] = _AliasedDict(
         "cn_stock_research_visits": "stock",
         "cn_stock_tick": "stock",
         "cn_stock_tick_l2": "stock",
+        "cn_stock_orderflow_events": "stock",
+        "cn_stock_orderflow_snapshots": "stock",
         "cn_etf_basic": "etf",
         "cn_etf_bars_daily": "etf",
         "cn_etf_bars_minute": "etf",
         "cn_etf_fundamental": "etf",
         "cn_etf_tick": "etf",
+        "cn_etf_orderflow_events": "etf",
+        "cn_etf_orderflow_snapshots": "etf",
         "cn_fund_basic": "fund",
         "cn_fund_managers": "fund",
         "cn_fund_nav": "fund",
@@ -1405,11 +1500,15 @@ SCHEMA: dict[str, DataFrameSchema] = _AliasedDict(
         "cn_stock_research_visits": CN_STOCK_RESEARCH_VISITS_SCHEMA,
         "cn_stock_tick": CN_STOCK_TICK_SCHEMA,
         "cn_stock_tick_l2": CN_STOCK_TICK_L2_SCHEMA,
+        "cn_stock_orderflow_events": CN_STOCK_ORDERFLOW_EVENTS_SCHEMA,
+        "cn_stock_orderflow_snapshots": CN_STOCK_ORDERFLOW_SNAPSHOTS_SCHEMA,
         "cn_etf_basic": CN_ETF_BASIC_SCHEMA,
         "cn_etf_bars_daily": CN_ETF_BARS_DAILY_SCHEMA,
         "cn_etf_bars_minute": CN_ETF_BARS_MINUTE_SCHEMA,
         "cn_etf_fundamental": CN_ETF_FUNDAMENTAL_SCHEMA,
         "cn_etf_tick": CN_ETF_TICK_SCHEMA,
+        "cn_etf_orderflow_events": CN_ETF_ORDERFLOW_EVENTS_SCHEMA,
+        "cn_etf_orderflow_snapshots": CN_ETF_ORDERFLOW_SNAPSHOTS_SCHEMA,
         "cn_fund_basic": CN_FUND_BASIC_SCHEMA,
         "cn_fund_managers": CN_FUND_MANAGERS_SCHEMA,
         "cn_fund_nav": CN_FUND_NAV_SCHEMA,

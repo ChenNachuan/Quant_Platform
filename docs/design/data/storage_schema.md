@@ -43,10 +43,10 @@ $QUANT_DATA_ROOT/
 │   ├── cn_stock_{auction,moneyflow,hsgt_hold,margin,lhb,lhb_seats,limit_pool,chips_perf}/{month}.parquet
 │   ├── cn_stock_{holder_num,block_trade,repurchase}/{holder_num,block_trade,repurchase}.parquet
 │   ├── cn_stock_{top_holders,restricted_release,holder_trade,pledge,research_visits}/{year}.parquet
-│   ├── cn_stock_{tick,tick_l2}/{date}.parquet
+│   ├── cn_stock_{tick,tick_l2,orderflow_events,orderflow_snapshots}/{date}.parquet
 │   │
 │   ├── cn_etf_basic/etf_basic.parquet
-│   ├── cn_etf_{bars_daily,bars_minute,tick}/{date}.parquet
+│   ├── cn_etf_{bars_daily,bars_minute,tick,orderflow_events,orderflow_snapshots}/{date}.parquet
 │   ├── cn_etf_fundamental/{month}.parquet
 │   │
 │   ├── cn_fund_{basic,managers,dividend}/{fund_basic,managers,dividend}.parquet
@@ -152,12 +152,14 @@ $QUANT_DATA_ROOT/
 | `cn_stock_pledge` | `asset/cn_stock_pledge/{year}.parquet` | 年 | 9 列：股权质押与解押明细；PK(`ticker`, `ann_date`, `holder_name`, `start_date`) |
 | `cn_stock_research_visits` | `asset/cn_stock_research_visits/{year}.parquet` | 年 | 7 列：机构调研记录；PK(`ticker`, `surv_date`, `org_name`) |
 
-### 7. 股票逐笔与十档 L2（2 张）
+### 7. 股票逐笔、十档 L2 与订单流（4 张）
 
 | 表名 | 文件路径 | 分区 | 关键列 / 约束 |
 |---|---|---|---|
 | `cn_stock_tick` | `asset/cn_stock_tick/{date}.parquet` | 日 | 9 列：逐笔成交（`volume` 已换算为股，`bs_flag`）；PK(`ticker`, `trade_date`, `seq`) |
 | `cn_stock_tick_l2` | `asset/cn_stock_tick_l2/{date}.parquet` | 日 | 49 列：10 档买卖盘口（40 列）+ 基础 8 列 + `quality_flag`；PK(`ticker`, `trade_date`, `seq`) |
+| `cn_stock_orderflow_events` | `asset/cn_stock_orderflow_events/{date}.parquet` | 日 | 10 列：标准化订单流事件（万分之一元定点价、`HHMMSSmmm×10^6` 纳秒时间戳、`event_type`/`side` 对齐 `orderflow_engine::Event`）；PK(`ticker`, `trade_date`, `seq`, `order_id`, `event_type`, `side`) |
+| `cn_stock_orderflow_snapshots` | `asset/cn_stock_orderflow_snapshots/{date}.parquet` | 日 | 45 列：十档定点整数快照（用于 `orderflow_engine` 重建盘口黄金对拍）；PK(`ticker`, `trade_date`, `timestamp`) |
 
 ### 8. 独立 ETF 域（5 张，暂不落 `cn_etf_pcf`）
 

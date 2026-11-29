@@ -128,12 +128,18 @@ cn_stock_pledge:
 cn_stock_research_visits:
   priority: [qdc]
 
-# --- 7. 个股 Tick 与 L2 行情 (2) ---
+# --- 7. 个股 Tick 与 L2 行情 (4) ---
 cn_stock_tick:
   priority: [qdc, amazingdata]
 
 cn_stock_tick_l2:
   priority: [qdc, amazingdata]
+
+cn_stock_orderflow_events:
+  priority: [qdc]
+
+cn_stock_orderflow_snapshots:
+  priority: [qdc]
 
 # --- 8. 独立 ETF 域 (5，不含 cn_etf_pcf) ---
 cn_etf_basic:
@@ -154,6 +160,12 @@ cn_etf_fundamental:
 
 cn_etf_tick:
   priority: [qdc, amazingdata]
+
+cn_etf_orderflow_events:
+  priority: [qdc]
+
+cn_etf_orderflow_snapshots:
+  priority: [qdc]
 
 # --- 9. 场外及场内公募基金 (5) ---
 cn_fund_basic:
