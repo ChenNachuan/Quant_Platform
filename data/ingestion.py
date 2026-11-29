@@ -311,9 +311,11 @@ NUMERIC_FIELDS: dict[str, tuple[str, ...]] = _AliasedDict(
         ),
         "cn_stock_pledge": ("pledge_amount", "pledge_ratio"),
         "cn_stock_research_visits": (),
-        # 股票逐笔与 L2 盘口 (2)
+        # 股票逐笔与 L2 盘口 (4)
         "cn_stock_tick": ("price", "volume", "amount"),
         "cn_stock_tick_l2": ("last_price", "volume", "amount"),
+        "cn_stock_orderflow_events": ("price", "volume"),
+        "cn_stock_orderflow_snapshots": ("last_price",),
         # 独立 ETF 域 (5)
         "cn_etf_basic": ("m_fee", "c_fee"),
         "cn_etf_bars_daily": (
@@ -336,6 +338,8 @@ NUMERIC_FIELDS: dict[str, tuple[str, ...]] = _AliasedDict(
             "total_nav",
         ),
         "cn_etf_tick": ("price", "volume", "amount"),
+        "cn_etf_orderflow_events": ("price", "volume"),
+        "cn_etf_orderflow_snapshots": ("last_price",),
         # 场外与上市公募基金 (5)
         "cn_fund_basic": ("m_fee", "c_fee"),
         "cn_fund_managers": (),
@@ -544,7 +548,11 @@ _AGGREGATE_CROSS_CHECK_TABLES = frozenset(
         "cn_etf_bars_minute",
         "cn_stock_tick",
         "cn_stock_tick_l2",
+        "cn_stock_orderflow_events",
+        "cn_stock_orderflow_snapshots",
         "cn_etf_tick",
+        "cn_etf_orderflow_events",
+        "cn_etf_orderflow_snapshots",
         "cn_futures_tick_l2",
     }
 )
@@ -1636,15 +1644,19 @@ TABLE_TO_DQC_GROUP: dict[str, str] = _AliasedDict(
         "cn_stock_holder_trade": "tabular",
         "cn_stock_pledge": "tabular",
         "cn_stock_research_visits": "tabular",
-        # 股票逐笔与 L2 盘口 (2)
+        # 股票逐笔与 L2 盘口 (4)
         "cn_stock_tick": "tabular",
         "cn_stock_tick_l2": "tabular",
+        "cn_stock_orderflow_events": "tabular",
+        "cn_stock_orderflow_snapshots": "tabular",
         # 独立 ETF 域 (5)
         "cn_etf_basic": "tabular",
         "cn_etf_bars_daily": "etf_bars_daily",
         "cn_etf_bars_minute": "etf_bars_minute",
         "cn_etf_fundamental": "tabular",
         "cn_etf_tick": "tabular",
+        "cn_etf_orderflow_events": "tabular",
+        "cn_etf_orderflow_snapshots": "tabular",
         # 场外与上市公募基金 (5)
         "cn_fund_basic": "tabular",
         "cn_fund_managers": "tabular",

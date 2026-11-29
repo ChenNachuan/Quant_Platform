@@ -401,7 +401,7 @@ class TestSourcePriorityConfig:
     def test_all_asset_tables_present(self):
         cfg = load_source_priority()
         asset_tables = {k for k in PARTITION_PATHS if k != "factor"}
-        assert len(asset_tables) == 51
+        assert len(asset_tables) == 55
         missing = asset_tables - (set(cfg) - {"cross_check"})
         assert not missing, f"missing in source_priority.yaml: {sorted(missing)}"
 

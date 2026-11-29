@@ -74,15 +74,19 @@ EXPECTED_TABLES = {
     "cn_stock_holder_trade",
     "cn_stock_pledge",
     "cn_stock_research_visits",
-    # Stock Tick & L2 (2)
+    # Stock Tick & L2 (4)
     "cn_stock_tick",
     "cn_stock_tick_l2",
-    # Independent ETF Domain (5)
+    "cn_stock_orderflow_events",
+    "cn_stock_orderflow_snapshots",
+    # Independent ETF Domain (7)
     "cn_etf_basic",
     "cn_etf_bars_daily",
     "cn_etf_bars_minute",
     "cn_etf_fundamental",
     "cn_etf_tick",
+    "cn_etf_orderflow_events",
+    "cn_etf_orderflow_snapshots",
     # OTC & Listed Mutual Funds (5)
     "cn_fund_basic",
     "cn_fund_managers",
@@ -573,6 +577,25 @@ def _valid_row(table: str) -> dict:
             "num_trades": 5.0,
             "quality_flag": 0,
         },
+        "cn_stock_orderflow_events": {
+            "ticker": "000001.SZ",
+            "trade_date": D,
+            "timestamp": 93_000_000_000_000,
+            "seq": 1,
+            "order_id": 1,
+            "price": 105_300,
+            "volume": 100,
+            "event_type": 1,
+            "side": 1,
+            "quality_flag": 0,
+        },
+        "cn_stock_orderflow_snapshots": {
+            "ticker": "000001.SZ",
+            "trade_date": D,
+            "timestamp": 93_000_000_000_000,
+            "last_price": 105_300,
+            "quality_flag": 0,
+        },
         "cn_etf_basic": {
             "ticker": "510300.SH",
             "name": "沪深300ETF",
@@ -635,6 +658,25 @@ def _valid_row(table: str) -> dict:
             "volume": 10_000,
             "amount": 34550.0,
             "bs_flag": "B",
+            "quality_flag": 0,
+        },
+        "cn_etf_orderflow_events": {
+            "ticker": "159915.SZ",
+            "trade_date": D,
+            "timestamp": 93_000_000_000_000,
+            "seq": 1,
+            "order_id": 1,
+            "price": 21_280,
+            "volume": 100,
+            "event_type": 1,
+            "side": 1,
+            "quality_flag": 0,
+        },
+        "cn_etf_orderflow_snapshots": {
+            "ticker": "159915.SZ",
+            "trade_date": D,
+            "timestamp": 93_000_000_000_000,
+            "last_price": 21_280,
             "quality_flag": 0,
         },
         "cn_fund_basic": {
@@ -763,6 +805,12 @@ def _valid_row(table: str) -> dict:
             row[f"bid_volume_{i}"] = 100 * i
             row[f"ask_price_{i}"] = 1650.0 + i * 0.01
             row[f"ask_volume_{i}"] = 100 * i
+    elif canonical in ("cn_stock_orderflow_snapshots", "cn_etf_orderflow_snapshots"):
+        for i in range(1, 11):
+            row[f"bid_price_{i}"] = 105_300 - i * 100
+            row[f"bid_volume_{i}"] = 100 * i
+            row[f"ask_price_{i}"] = 105_300 + i * 100
+            row[f"ask_volume_{i}"] = 100 * i
     return row
 
 
@@ -774,12 +822,12 @@ def _valid_df(table: str) -> pd.DataFrame:
 # Table set completeness (52 canonical tables = 47 A-share + 4 futures + 1 factor)
 # ---------------------------------------------------------------------------
 class TestSchemaRegistry:
-    def test_exactly_fifty_two_canonical_tables(self):
+    def test_exactly_fifty_six_canonical_tables(self):
         assert set(SCHEMA) == EXPECTED_TABLES
-        assert len(SCHEMA) == 52
+        assert len(SCHEMA) == 56
 
-    def test_exactly_forty_seven_a_share_tables(self):
-        assert len(A_SHARE_TABLES) == 47
+    def test_exactly_fifty_one_a_share_tables(self):
+        assert len(A_SHARE_TABLES) == 51
         assert all(
             not t.startswith("cn_futures_") and t != "factor" for t in A_SHARE_TABLES
         )
@@ -790,11 +838,11 @@ class TestSchemaRegistry:
 
     def test_partition_paths_cover_all_tables(self):
         assert set(PARTITION_PATHS) == EXPECTED_TABLES
-        assert len(PARTITION_PATHS) == 52
+        assert len(PARTITION_PATHS) == 56
 
     def test_table_family_covers_all_tables(self):
         assert set(TABLE_FAMILY) == EXPECTED_TABLES
-        assert len(TABLE_FAMILY) == 52
+        assert len(TABLE_FAMILY) == 56
 
     def test_no_ext_or_shared_cn_reference_dirs(self):
         for table, path in PARTITION_PATHS.items():

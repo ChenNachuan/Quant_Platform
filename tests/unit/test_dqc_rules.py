@@ -1500,7 +1500,7 @@ class TestExtendedDqcRuleCoverage:
 
         missing = set(PARTITION_PATHS) - set(TABLE_TO_DQC_GROUP)
         assert not missing, f"tables missing DQC group: {missing}"
-        assert len(TABLE_TO_DQC_GROUP) == len(PARTITION_PATHS) == 52
+        assert len(TABLE_TO_DQC_GROUP) == len(PARTITION_PATHS) == 56
         for table, grp in TABLE_TO_DQC_GROUP.items():
             assert grp in DQC_RULE_FILES, f"{table} -> unknown DQC group {grp!r}"
 
