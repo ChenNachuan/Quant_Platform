@@ -290,6 +290,84 @@ class TestCorporateActionsSplitAndCrossCheck:
         assert idx_norm["volume"].tolist() == [100000, 50000]
         assert idx_norm["amount"].tolist() == pytest.approx([2000000.0, 600000.0])
 
+    def test_tushare_corporate_actions_dedups_repeated_implementations(self):
+        # Tushare pro.dividend 同次分红跨不同 end_date 返回多条相同“实施”行时应去重，
+        # 避免 _finalize_corporate_actions 翻倍求和；同日不同金额（如 0.2 + 0.3）仍保留求和。
+        ts_dup = pd.DataFrame(
+            {
+                "ts_code": [
+                    "000418.SZ",
+                    "000418.SZ",
+                    "000418.SZ",
+                    "600811.SH",
+                    "600811.SH",
+                    "000001.SZ",
+                    "000001.SZ",
+                ],
+                "div_proc": ["实施"] * 7,
+                "end_date": [
+                    "20181122",
+                    "20180930",
+                    "20180630",
+                    "19951231",
+                    "19941231",
+                    "20231231",
+                    "20231231",
+                ],
+                "ex_date": [
+                    "20190423",
+                    "20190423",
+                    "20190423",
+                    "19960730",
+                    "19960730",
+                    "20240614",
+                    "20240614",
+                ],
+                "ann_date": [
+                    "20190416",
+                    "20190416",
+                    None,
+                    "19960723",
+                    None,
+                    "20240607",
+                    "20240607",
+                ],
+                "record_date": [
+                    "20190422",
+                    "20190422",
+                    "20190422",
+                    "19960729",
+                    "19960729",
+                    "20240613",
+                    "20240613",
+                ],
+                "cash_div_tax": [4.0, 4.0, 4.0, 0.166, 0.166, 0.2, 0.3],
+                "stk_div": [0.0, 0.0, 0.0, 0.166, 0.166, 0.0, 0.0],
+            }
+        )
+        out = normalize("tushare", ts_dup, dataset="corporate_actions")
+        r418 = out[
+            (out["ticker"] == "000418.SZ") & (out["event_type"] == "dividend")
+        ].iloc[0]
+        assert r418["cash_dividend"] == pytest.approx(4.0)
+        assert r418["announce_date"] == date(2019, 4, 16)
+
+        r811_div = out[
+            (out["ticker"] == "600811.SH") & (out["event_type"] == "dividend")
+        ].iloc[0]
+        r811_bon = out[
+            (out["ticker"] == "600811.SH") & (out["event_type"] == "bonus")
+        ].iloc[0]
+        assert r811_div["cash_dividend"] == pytest.approx(0.166)
+        assert r811_bon["stock_dividend"] == pytest.approx(0.166)
+        assert r811_div["announce_date"] == date(1996, 7, 23)
+
+        r001 = out[
+            (out["ticker"] == "000001.SZ") & (out["event_type"] == "dividend")
+        ].iloc[0]
+        assert r001["cash_dividend"] == pytest.approx(0.5)
+        SCHEMA["cn_stock_corporate_actions"].validate(out)
+
 
 class TestFundamentalAndDailyStatus:
     def test_fundamental_qdc_and_tushare_units_and_schema(self):
@@ -428,6 +506,24 @@ class TestFundamentalAndDailyStatus:
         assert pd.isna(ad_row0["down_limit"])
         assert pd.isna(ad_row0["limit_pct"])
         SCHEMA["cn_stock_daily_status"].validate(ad_norm)
+
+        ts_unlim = pd.DataFrame(
+            {
+                "ts_code": ["688802.SH", "000001.SZ"],
+                "trade_date": ["20261113", "20261113"],
+                "pre_close": [13.31, 11.79],
+                "up_limit": [999999.999, 12.97],
+                "down_limit": [0.01, 10.61],
+            }
+        )
+        ts_norm = normalize("tushare", ts_unlim, dataset="daily_status")
+        ts_row0 = ts_norm.loc[ts_norm["ticker"] == "688802.SH"].iloc[0]
+        assert pd.isna(ts_row0["up_limit"])
+        assert pd.isna(ts_row0["down_limit"])
+        assert pd.isna(ts_row0["limit_pct"])
+        ts_row1 = ts_norm.loc[ts_norm["ticker"] == "000001.SZ"].iloc[0]
+        assert ts_row1["limit_pct"] == pytest.approx(0.1001, abs=1e-4)
+        SCHEMA["cn_stock_daily_status"].validate(ts_norm)
 
 
 class TestMinuteBarsC03AndIngestion:

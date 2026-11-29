@@ -16,6 +16,7 @@ import fnmatch
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -557,12 +558,22 @@ def _cross_check_section(
     return dict(section) if isinstance(section, dict) else {}
 
 
+_DATE_SPEC_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}|\d{4}-\d{2}-\d{2}\.\.(?:\d{4}-\d{2}-\d{2})?|\.\.\d{4}-\d{2}-\d{2})$"
+)
+
+
 def load_tolerance_overrides(
     asset_type: str,
     *,
+    trade_date: str | date | None = None,
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """读取 ``cross_check.tolerance_overrides`` 中指定表的按子类分级容差配置。"""
+    """读取 ``cross_check.tolerance_overrides`` 中指定表的按子类分级容差配置。
+
+    支持在表配置下通过 ``"YYYY-MM-DD..YYYY-MM-DD"`` 嵌套覆盖特定历史日期段的子类容差，
+    命中时按组名就地合并以保持静态子类（如 ``bond`` 先于 ``equity``）匹配优先级。
+    """
     section = _cross_check_section(path)
     all_overrides = section.get("tolerance_overrides") or {}
     if not isinstance(all_overrides, dict):
@@ -573,11 +584,30 @@ def load_tolerance_overrides(
     table_overrides = all_overrides.get(key)
     if not isinstance(table_overrides, dict):
         return {}
-    return {
-        str(group): dict(cfg)
-        for group, cfg in table_overrides.items()
-        if isinstance(cfg, dict)
-    }
+    result: dict[str, dict[str, Any]] = {}
+    dated_entries: list[tuple[str, dict[str, Any]]] = []
+    for group, cfg in table_overrides.items():
+        if not isinstance(cfg, dict):
+            continue
+        group_str = str(group)
+        if _DATE_SPEC_RE.match(group_str):
+            dated_entries.append((group_str, cfg))
+        else:
+            result[group_str] = dict(cfg)
+    date_str = _as_date_str(trade_date)[:10] if trade_date is not None else ""
+    if date_str:
+        for spec, dated_groups in dated_entries:
+            if not _date_matches_spec(date_str, spec):
+                continue
+            for sub_group, sub_cfg in dated_groups.items():
+                if not isinstance(sub_cfg, dict):
+                    continue
+                sub_key = str(sub_group)
+                if sub_key in result:
+                    result[sub_key] = {**result[sub_key], **sub_cfg}
+                else:
+                    result[sub_key] = dict(sub_cfg)
+    return result
 
 
 def _date_matches_spec(target_date: str, spec: str) -> bool:
@@ -794,6 +824,29 @@ def get_field_overrides(
 
 
 # --- 五级容差查询 ---
+def _extract_tol_override(raw: Any, default_mode: str) -> tuple[float, str] | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw), default_mode
+    if isinstance(raw, Mapping) and "value" in raw:
+        val = raw["value"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            mode_val = raw.get("mode", default_mode)
+            if mode_val not in ("absolute", "relative"):
+                raise ValueError(f"invalid tolerance mode {mode_val!r}")
+            return float(val), str(mode_val)
+    return None
+
+
+def _extract_min_abs_diff(raw: Any) -> float:
+    if isinstance(raw, Mapping) and "min_abs_diff" in raw:
+        val = raw["min_abs_diff"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if float(val) < 0:
+                raise ValueError(f"min_abs_diff must be >= 0, got {val!r}")
+            return float(val)
+    return 0.0
+
+
 def _resolve_tolerance_from_parts(
     field: str,
     base_table: Mapping[str, float],
@@ -801,6 +854,19 @@ def _resolve_tolerance_from_parts(
     asset_type: str | None = None,
     ticker: str | None = None,
 ) -> tuple[float, str]:
+    value, mode, _ = _resolve_tolerance_rule_from_parts(
+        field, base_table, overrides, asset_type=asset_type, ticker=ticker
+    )
+    return value, mode
+
+
+def _resolve_tolerance_rule_from_parts(
+    field: str,
+    base_table: Mapping[str, float],
+    overrides: Mapping[str, Mapping[str, Any]],
+    asset_type: str | None = None,
+    ticker: str | None = None,
+) -> tuple[float, str, float]:
     cls = TOLERANCE_CLASS.get(field, "default")
     value = float(base_table[cls] if cls in base_table else base_table["default"])
     mode = "absolute" if cls in _ABSOLUTE_CLASSES else "relative"
@@ -808,14 +874,17 @@ def _resolve_tolerance_from_parts(
     if asset_type and ticker and overrides:
         for group_name, group_tols in overrides.items():
             if _ticker_in_group(ticker, group_name, asset_type, group_cfg=group_tols):
-                override_val = group_tols.get(field)
-                if override_val is None:
-                    override_val = group_tols.get(cls)
-                if isinstance(override_val, (int, float)) and not isinstance(
-                    override_val, bool
-                ):
-                    return float(override_val), mode
-    return value, mode
+                group_modes = group_tols.get("modes")
+                group_mode = (
+                    str(group_modes.get(field) or group_modes.get(cls) or mode)
+                    if isinstance(group_modes, Mapping)
+                    else mode
+                )
+                for candidate in (group_tols.get(field), group_tols.get(cls)):
+                    parsed = _extract_tol_override(candidate, group_mode)
+                    if parsed is not None:
+                        return parsed[0], parsed[1], _extract_min_abs_diff(candidate)
+    return value, mode, 0.0
 
 
 def tolerance_for(
@@ -824,16 +893,41 @@ def tolerance_for(
     *,
     asset_type: str | None = None,
     ticker: str | None = None,
+    trade_date: str | date | None = None,
     path: str | os.PathLike[str] | None = None,
 ) -> tuple[float, str]:
     """返回 *field* 的 ``(容差阈值, 比较模式)``（``absolute`` 或 ``relative``）；支持按资产子类覆盖容差。"""
     table = dict(tolerances) if tolerances is not None else load_tolerances(path)
     overrides = (
-        load_tolerance_overrides(asset_type, path=path) if asset_type and ticker else {}
+        load_tolerance_overrides(asset_type, trade_date=trade_date, path=path)
+        if asset_type and ticker
+        else {}
     )
     return _resolve_tolerance_from_parts(
         field, table, overrides, asset_type=asset_type, ticker=ticker
     )
+
+
+def _exceeds_tolerance(
+    diff: pd.Series,
+    base: pd.Series,
+    tol: float | pd.Series,
+    mode: str | pd.Series,
+    min_abs_diff: float | pd.Series = 0.0,
+    other: pd.Series | None = None,
+) -> pd.Series:
+    rel_bad = (diff / base.abs().clip(lower=1e-9)) > tol
+    if isinstance(min_abs_diff, pd.Series) or float(min_abs_diff) > 0:
+        floor_ok = diff <= min_abs_diff
+        if other is not None:
+            floor_ok = floor_ok & (base.abs() > 0) & (other.abs() > 0)
+        rel_bad = rel_bad & ~floor_ok
+    if isinstance(mode, str):
+        if mode == "absolute":
+            return diff > tol
+        return rel_bad
+    is_abs = mode == "absolute"
+    return (is_abs & (diff > tol)) | (~is_abs & rel_bad)
 
 
 # --- 交叉校验数据结构 ---
@@ -939,20 +1033,42 @@ def cross_source_check(
     )
     exemptions = load_exemptions(canonical, trade_date=resolved_trade_date or None)
     base_tols = dict(tolerances) if tolerances is not None else load_tolerances()
-    table_overrides = load_tolerance_overrides(canonical)
+    table_overrides = load_tolerance_overrides(
+        canonical, trade_date=resolved_trade_date or None
+    )
 
-    def _field_tol(field_name: str) -> tuple[float | pd.Series, str]:
-        base_tol, mode = _resolve_tolerance_from_parts(field_name, base_tols, {})
+    def _field_tol(
+        field_name: str,
+    ) -> tuple[float | pd.Series, str | pd.Series, float | pd.Series]:
+        base_tol, base_mode, base_min_abs = _resolve_tolerance_rule_from_parts(
+            field_name, base_tols, {}
+        )
         if not table_overrides or both.empty:
-            return base_tol, mode
-        unique_tickers = both["ticker"].astype(str).unique()
-        tol_map = {
-            t: _resolve_tolerance_from_parts(
+            return base_tol, base_mode, base_min_abs
+        tickers_s = both["ticker"].astype(str)
+        unique_tickers = tickers_s.unique()
+        resolved_map = {
+            t: _resolve_tolerance_rule_from_parts(
                 field_name, base_tols, table_overrides, asset_type=canonical, ticker=t
-            )[0]
+            )
             for t in unique_tickers
         }
-        return both["ticker"].astype(str).map(tol_map).astype("float64"), mode
+        tol_ser = tickers_s.map({t: v[0] for t, v in resolved_map.items()}).astype(
+            "float64"
+        )
+        modes = {v[1] for v in resolved_map.values()}
+        min_abs_vals = {v[2] for v in resolved_map.values()}
+        min_abs_out: float | pd.Series = (
+            next(iter(min_abs_vals))
+            if len(min_abs_vals) == 1
+            else tickers_s.map({t: v[2] for t, v in resolved_map.items()}).astype(
+                "float64"
+            )
+        )
+        if len(modes) == 1:
+            return tol_ser, next(iter(modes)), min_abs_out
+        mode_ser = tickers_s.map({t: v[1] for t, v in resolved_map.items()}).astype(str)
+        return tol_ser, mode_ser, min_abs_out
 
     _ohlc_nullable_when_zero_vol = frozenset({"open", "high", "low"})
     zero_vol_close_ok: pd.Series | None = None
@@ -963,12 +1079,9 @@ def cross_source_check(
         vol_b = pd.to_numeric(both["volume_b"], errors="coerce")
         cls_a = pd.to_numeric(both["close_a"], errors="coerce").astype("float64")
         cls_b = pd.to_numeric(both["close_b"], errors="coerce").astype("float64")
-        close_tol, close_mode = _field_tol("close")
+        close_tol, close_mode, _ = _field_tol("close")
         close_diff = (cls_a - cls_b).abs()
-        if close_mode == "absolute":
-            close_ok = close_diff <= close_tol
-        else:
-            close_ok = (close_diff / cls_a.abs().clip(lower=1e-9)) <= close_tol
+        close_ok = ~_exceeds_tolerance(close_diff, cls_a, close_tol, close_mode)
         zero_vol_close_ok = (
             (vol_a == 0) & (vol_b == 0) & cls_a.notna() & cls_b.notna() & close_ok
         )
@@ -997,28 +1110,22 @@ def cross_source_check(
             neg_vs_nan = ((a < 0) & nb) | ((b < 0) & na)
             effective_one_missing = effective_one_missing & ~neg_vs_nan
         diff = (a - b).abs()
-        tol, mode = _field_tol(field)
-        if mode == "absolute":
-            bad = valid & (diff > tol)
-        else:
-            base = a.abs().clip(lower=1e-9)
-            bad = valid & ((diff / base) > tol)
+        tol, mode, min_abs_diff = _field_tol(field)
+        bad = valid & _exceeds_tolerance(
+            diff, a, tol, mode, min_abs_diff=min_abs_diff, other=b
+        )
         if (
             field in _ohlc_nullable_when_zero_vol
             and zero_vol_close_ok is not None
             and cls_a is not None
             and cls_b is not None
         ):
-            if mode == "absolute":
-                a_is_close = a.notna() & ((a - cls_a).abs() <= tol)
-                b_is_close = b.notna() & ((b - cls_b).abs() <= tol)
-            else:
-                a_is_close = a.notna() & (
-                    ((a - cls_a).abs() / cls_a.abs().clip(lower=1e-9)) <= tol
-                )
-                b_is_close = b.notna() & (
-                    ((b - cls_b).abs() / cls_b.abs().clip(lower=1e-9)) <= tol
-                )
+            a_is_close = a.notna() & ~_exceeds_tolerance(
+                (a - cls_a).abs(), cls_a, tol, mode
+            )
+            b_is_close = b.notna() & ~_exceeds_tolerance(
+                (b - cls_b).abs(), cls_b, tol, mode
+            )
             exempt_zero_vol = (
                 effective_one_missing & zero_vol_close_ok & (a_is_close | b_is_close)
             )
@@ -1109,21 +1216,31 @@ def cross_source_check_aggregate(
     exemptions = load_exemptions(canonical, trade_date=resolved_trade_date or None)
     base_tols = dict(tolerances) if tolerances is not None else load_tolerances()
     table_overrides = (
-        load_tolerance_overrides(canonical) if "ticker" in both.columns else {}
+        load_tolerance_overrides(canonical, trade_date=resolved_trade_date or None)
+        if "ticker" in both.columns
+        else {}
     )
 
-    def _field_tol(field_name: str) -> tuple[float | pd.Series, str]:
-        base_tol, mode = _resolve_tolerance_from_parts(field_name, base_tols, {})
+    def _field_tol(field_name: str) -> tuple[float | pd.Series, str | pd.Series]:
+        base_tol, base_mode = _resolve_tolerance_from_parts(field_name, base_tols, {})
         if not table_overrides or both.empty:
-            return base_tol, mode
-        unique_tickers = both["ticker"].astype(str).unique()
-        tol_map = {
+            return base_tol, base_mode
+        tickers_s = both["ticker"].astype(str)
+        unique_tickers = tickers_s.unique()
+        resolved_map = {
             t: _resolve_tolerance_from_parts(
                 field_name, base_tols, table_overrides, asset_type=canonical, ticker=t
-            )[0]
+            )
             for t in unique_tickers
         }
-        return both["ticker"].astype(str).map(tol_map).astype("float64"), mode
+        tol_ser = tickers_s.map({t: v[0] for t, v in resolved_map.items()}).astype(
+            "float64"
+        )
+        modes = {v[1] for v in resolved_map.values()}
+        if len(modes) == 1:
+            return tol_ser, next(iter(modes))
+        mode_ser = tickers_s.map({t: v[1] for t, v in resolved_map.items()}).astype(str)
+        return tol_ser, mode_ser
 
     sample_col = "ticker" if "ticker" in both.columns else group_cols[0]
     mismatched: dict[str, MismatchDetail] = {}
@@ -1135,11 +1252,7 @@ def cross_source_check_aggregate(
         one_missing = na ^ nb
         diff = (a - b).abs()
         tol, mode = _field_tol(field)
-        if mode == "absolute":
-            bad = valid & (diff > tol)
-        else:
-            base = a.abs().clip(lower=1e-9)
-            bad = valid & ((diff / base) > tol)
+        bad = valid & _exceeds_tolerance(diff, a, tol, mode)
         bad = bad | one_missing
         is_exempt = pd.Series(False, index=both.index, dtype=bool)
         if exemptions and not both.empty and "ticker" in both.columns:
@@ -1777,6 +1890,39 @@ def _backfill_missing_tickers_for_stock_daily(
     return combined.reset_index(drop=True)
 
 
+def _lookup_prev_etf_adjfactor(
+    data_root: str | os.PathLike[str],
+    tickers: pd.Series,
+    trade_date: date,
+) -> pd.Series:
+    """为 Tushare 当日零成交缺席的 ETF 从上一可用资产日切片继承 ``adjfactor``。"""
+    if tickers.empty:
+        return pd.Series(dtype="float64", index=tickers.index)
+    asset_dir = Path(data_root) / "asset" / "cn_etf_bars_daily"
+    if not asset_dir.is_dir():
+        return pd.Series(float("nan"), index=tickers.index, dtype="float64")
+    target_str = trade_date.strftime("%Y-%m-%d")
+    prev_files = sorted(
+        p
+        for p in asset_dir.glob("*.parquet")
+        if len(p.stem) == 10 and p.stem < target_str
+    )
+    if not prev_files:
+        return pd.Series(float("nan"), index=tickers.index, dtype="float64")
+    try:
+        prev_df = pd.read_parquet(prev_files[-1], columns=["ticker", "adjfactor"])
+    except Exception:  # noqa: BLE001
+        return pd.Series(float("nan"), index=tickers.index, dtype="float64")
+    if prev_df.empty or not {"ticker", "adjfactor"} <= set(prev_df.columns):
+        return pd.Series(float("nan"), index=tickers.index, dtype="float64")
+    prev_adj = pd.to_numeric(prev_df["adjfactor"], errors="coerce")
+    valid = prev_df[prev_adj.notna() & (prev_adj > 0)]
+    mapping = dict(
+        zip(valid["ticker"].astype(str), prev_adj.loc[valid.index].astype(float))
+    )
+    return tickers.astype(str).map(mapping).astype("float64")
+
+
 def _apply_field_overrides(
     df: pd.DataFrame,
     primary_src: str,
@@ -1840,6 +1986,9 @@ def _apply_field_overrides(
                 f
                 for f in fields
                 if f in ov_norm.columns
+                and not (
+                    f == "adjfactor" and bool(ov_norm.attrs.get("synthetic_adjfactor"))
+                )
                 and not (is_stock_qdc_adj and f == "adjfactor" and not raw_has_qdc_adj)
             ]
             if join_keys and valid_fields:
@@ -1850,15 +1999,29 @@ def _apply_field_overrides(
                 for field in valid_fields:
                     ov_col = f"{field}_ov"
                     if ov_col in merged.columns:
-                        if is_stock_qdc_adj and field == "adjfactor":
-                            need_local_adj_mask = pd.Series(
-                                merged[ov_col].isna().to_numpy(),
-                                index=out.index,
-                                dtype=bool,
-                            )
+                        if field == "adjfactor":
+                            if is_stock_qdc_adj:
+                                need_local_adj_mask = pd.Series(
+                                    merged[ov_col].isna().to_numpy(),
+                                    index=out.index,
+                                    dtype=bool,
+                                )
                             if bool(merged[ov_col].notna().any()):
                                 adj_overridden = True
-                        combined = merged[ov_col].combine_first(merged[field])
+                        ov_series = merged[ov_col]
+                        if (
+                            canonical == "cn_etf_bars_daily"
+                            and field == "adjfactor"
+                            and bool(ov_series.isna().any())
+                        ):
+                            prev_adj = _lookup_prev_etf_adjfactor(
+                                data_root, merged["ticker"], trade_date
+                            )
+                            ov_series = ov_series.combine_first(prev_adj)
+                            adj_overridden = adj_overridden or bool(
+                                prev_adj.notna().any()
+                            )
+                        combined = ov_series.combine_first(merged[field])
                         if str(out[field].dtype) == "Int64":
                             merged[field] = combined.astype("Int64")
                         else:

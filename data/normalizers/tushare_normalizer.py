@@ -260,6 +260,13 @@ def _normalize_daily_status(raw_df: pd.DataFrame) -> pd.DataFrame:
         else:
             df[price_col] = np.nan
 
+    # 清洗无涨跌幅限制日占位哨兵值（tushare.stk_limit 返回 up_limit>=9999 配对 down_limit<=0.01）
+    unlim_sentinel = df["up_limit"] >= 9999.0
+    if unlim_sentinel.any():
+        df.loc[unlim_sentinel, "up_limit"] = np.nan
+        paired_down = unlim_sentinel & (df["down_limit"] <= 0.01)
+        df.loc[paired_down, "down_limit"] = np.nan
+
     valid_ratio = (df["pre_close"] > 0) & df["up_limit"].notna()
     limit_pct = pd.Series(np.nan, index=df.index, dtype="float64")
     limit_pct.loc[valid_ratio] = (
@@ -347,52 +354,76 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
         else pd.Series(None, index=df.index, dtype="object")
     )
 
-    cash = pd.to_numeric(df.get("cash_div_tax"), errors="coerce").fillna(0.0)
-    bo = pd.to_numeric(df.get("stk_bo_rate"), errors="coerce").fillna(0.0)
-    co = pd.to_numeric(df.get("stk_co_rate"), errors="coerce").fillna(0.0)
+    cash = (
+        pd.to_numeric(df["cash_div_tax"], errors="coerce").fillna(0.0)
+        if "cash_div_tax" in df.columns
+        else pd.Series(0.0, index=df.index)
+    )
+    bo = (
+        pd.to_numeric(df["stk_bo_rate"], errors="coerce").fillna(0.0)
+        if "stk_bo_rate" in df.columns
+        else pd.Series(0.0, index=df.index)
+    )
+    co = (
+        pd.to_numeric(df["stk_co_rate"], errors="coerce").fillna(0.0)
+        if "stk_co_rate" in df.columns
+        else pd.Series(0.0, index=df.index)
+    )
     stock_div = bo + co
     if "stk_div" in df.columns:
         stk_total = pd.to_numeric(df["stk_div"], errors="coerce").fillna(0.0)
         stock_div = stock_div.where(stock_div > 0, stk_total)
 
+    def _dedup_event_rows(sub_df: pd.DataFrame, val_col: str) -> pd.DataFrame:
+        # Tushare pro.dividend 在跨期查询中常对同一次分红/送转返回多条重复“实施”行
+        # （仅 end_date 不同或缺失 ann_date）；在聚合求和前按同日同金额去重并优先保留日期完整行。
+        work = sub_df.copy()
+        work["_val_key"] = pd.to_numeric(work[val_col], errors="coerce").round(4)
+        work["_has_dates"] = work["announce_date"].notna().astype(int) + work[
+            "record_date"
+        ].notna().astype(int)
+        return (
+            work.sort_values("_has_dates", kind="mergesort")
+            .drop_duplicates(subset=["ticker", "ex_date", "_val_key"], keep="last")
+            .drop(columns=["_val_key", "_has_dates"])
+        )
+
     parts: list[pd.DataFrame] = []
     cash_mask = cash > 0
     if cash_mask.any():
-        parts.append(
-            pd.DataFrame(
-                {
-                    "ticker": df.loc[cash_mask, "ticker"].values,
-                    "ex_date": df.loc[cash_mask, "ex_date"].values,
-                    "event_type": "dividend",
-                    "announce_date": ann.loc[cash_mask].values,
-                    "record_date": rec.loc[cash_mask].values,
-                    "detail": [f"每股派{v:.6g}元" for v in cash.loc[cash_mask]],
-                    "cash_dividend": cash.loc[cash_mask].values,
-                    "stock_dividend": np.nan,
-                    "rights_price": np.nan,
-                    "rights_ratio": np.nan,
-                }
-            )
+        div_df = pd.DataFrame(
+            {
+                "ticker": df.loc[cash_mask, "ticker"].values,
+                "ex_date": df.loc[cash_mask, "ex_date"].values,
+                "event_type": "dividend",
+                "announce_date": ann.loc[cash_mask].values,
+                "record_date": rec.loc[cash_mask].values,
+                "detail": [f"每股派{v:.6g}元" for v in cash.loc[cash_mask]],
+                "cash_dividend": cash.loc[cash_mask].values,
+                "stock_dividend": np.nan,
+                "rights_price": np.nan,
+                "rights_ratio": np.nan,
+            }
         )
+        parts.append(_dedup_event_rows(div_df, "cash_dividend"))
 
     stock_mask = stock_div > 0
     if stock_mask.any():
-        parts.append(
-            pd.DataFrame(
-                {
-                    "ticker": df.loc[stock_mask, "ticker"].values,
-                    "ex_date": df.loc[stock_mask, "ex_date"].values,
-                    "event_type": "bonus",
-                    "announce_date": ann.loc[stock_mask].values,
-                    "record_date": rec.loc[stock_mask].values,
-                    "detail": [f"每股送转{v:.6g}股" for v in stock_div.loc[stock_mask]],
-                    "cash_dividend": np.nan,
-                    "stock_dividend": stock_div.loc[stock_mask].values,
-                    "rights_price": np.nan,
-                    "rights_ratio": np.nan,
-                }
-            )
+        bon_df = pd.DataFrame(
+            {
+                "ticker": df.loc[stock_mask, "ticker"].values,
+                "ex_date": df.loc[stock_mask, "ex_date"].values,
+                "event_type": "bonus",
+                "announce_date": ann.loc[stock_mask].values,
+                "record_date": rec.loc[stock_mask].values,
+                "detail": [f"每股送转{v:.6g}股" for v in stock_div.loc[stock_mask]],
+                "cash_dividend": np.nan,
+                "stock_dividend": stock_div.loc[stock_mask].values,
+                "rights_price": np.nan,
+                "rights_ratio": np.nan,
+            }
         )
+        parts.append(_dedup_event_rows(bon_df, "stock_dividend"))
 
     if not parts:
         return _finalize_corporate_actions(pd.DataFrame())

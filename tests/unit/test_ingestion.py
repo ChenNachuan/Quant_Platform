@@ -435,8 +435,11 @@ class TestSourcePriorityConfig:
                     assert ranks == sorted(ranks), (
                         f"{table}: priority {priority} violates straightflush->qdc->amazingdata->tushare order"
                     )
+            allowed_tushare_overrides = {("cn_etf_bars_daily", "adjfactor")}
             overrides = entry.get("field_override") or {}
             for field, src in overrides.items():
+                if (table, field) in allowed_tushare_overrides and src == "tushare":
+                    continue  # ETF pro.fund_adj 非 A 股 1次/小时 限频接口，且为唯一 ETF 复权因子来源
                 assert src != "tushare", (
                     f"{table}: field_override {field} must not depend on rate-limited tushare"
                 )
@@ -460,6 +463,7 @@ class TestSourcePriorityConfig:
         assert get_field_overrides("cn_etf_bars_daily") == {
             "volume": "amazingdata",
             "amount": "amazingdata",
+            "adjfactor": "tushare",
         }
         assert get_field_overrides("fundamental") == {}
         assert get_field_overrides("bars_minute") == {}
@@ -916,6 +920,115 @@ class TestTieredCrossCheckTolerancesAndExemptions:
         )
         assert res.mismatched_fields == {}
         assert respond(res) == "silent"
+
+    def test_index_relative_ohl_and_date_scoped_exemptions(self):
+        # Equity index: open/high/low use 0.5% relative; close stays 0.05 abs (or 0.5% rel pre-2022-09)
+        for field in ("open", "high", "low"):
+            assert tolerance_for(
+                field, asset_type="cn_stock_index_bars_daily", ticker="000300.SH"
+            ) == (0.005, "relative")
+        assert tolerance_for(
+            "close", asset_type="cn_stock_index_bars_daily", ticker="000300.SH"
+        ) == (0.05, "absolute")
+        assert tolerance_for(
+            "close",
+            asset_type="cn_stock_index_bars_daily",
+            ticker="000300.SH",
+            trade_date="2018-06-15",
+        ) == (0.005, "relative")
+        # Bond and cross-border indices preserve absolute tolerances
+        assert tolerance_for(
+            "open", asset_type="cn_stock_index_bars_daily", ticker="000012.SH"
+        ) == (0.20, "absolute")
+        assert tolerance_for(
+            "close",
+            asset_type="cn_stock_index_bars_daily",
+            ticker="000012.SH",
+            trade_date="2018-06-15",
+        ) == (0.20, "absolute")
+
+        # Mixed-mode check in one cross-section: bond open uses 0.20 abs, equity open uses 0.5% rel
+        primary = pd.DataFrame(
+            {
+                "ticker": ["000012.SH", "000300.SH", "000139.SH"],
+                "trade_date": [date(2026, 3, 2)] * 3,
+                "open": [200.0, 4000.0, 300.0],
+                "high": [201.0, 4020.0, 305.0],
+                "low": [199.0, 3980.0, 295.0],
+                "close": [200.5, 4010.0, 302.0],
+                "volume": [1e6, 1e9, 1e9],
+                "amount": [2e8, 2e11, 2e10],
+            }
+        )
+        secondary = primary.copy()
+        secondary.loc[0, "open"] = 200.15  # 0.15 <= 0.20 bond abs
+        secondary.loc[1, "open"] = 4010.0  # 0.25% <= 0.5% equity rel
+        secondary.loc[2, "volume"] = 1e6  # 000139.SH volume exempted (unit quirk)
+        res_ok = cross_source_check(
+            primary,
+            secondary,
+            "cn_stock_index_bars_daily",
+            date(2026, 3, 2),
+            secondary_source="tushare",
+        )
+        assert res_ok.mismatched_fields == {}
+
+        # Exceeding bond abs (0.25 > 0.20) or equity rel (25/4000 > 0.5%) or 000139.SH amount must flag
+        secondary_bad = secondary.copy()
+        secondary_bad.loc[0, "open"] = 200.25
+        secondary_bad.loc[1, "high"] = 4050.0  # 30/4020 = 0.75% > 0.5%
+        secondary_bad.loc[2, "amount"] = 2.5e10
+        res_bad = cross_source_check(
+            primary,
+            secondary_bad,
+            "cn_stock_index_bars_daily",
+            date(2026, 3, 2),
+            secondary_source="tushare",
+        )
+        assert set(res_bad.mismatched_fields) == {"open", "high", "amount"}
+        assert res_bad.mismatched_fields["open"].sample_tickers == ["000012.SH"]
+
+        # Date-scoped exemptions: 000688.SH (<=2025-04-30), 000849.SH (2021-11-22..2025-12-31), 399005.SZ (<=2016-12-31)
+        pre_day = date(2025, 4, 7)
+        df_pre = pd.DataFrame(
+            {
+                "ticker": ["000688.SH", "000849.SH"],
+                "trade_date": [pre_day, pre_day],
+                "open": [1000.0, 10000.0],
+                "high": [1020.0, 10100.0],
+                "low": [980.0, 9900.0],
+                "close": [1010.0, 10050.0],
+                "volume": [4e8, 5e8],
+                "amount": [2e10, 1e10],
+            }
+        )
+        df_pre_qdc = df_pre.copy()
+        df_pre_qdc.loc[0, ["high", "volume", "amount"]] = [1035.0, 1e9, 6e10]
+        df_pre_qdc.loc[1, ["open", "high", "low"]] = [9850.0, 10250.0, 9800.0]
+        res_pre = cross_source_check(
+            df_pre,
+            df_pre_qdc,
+            "cn_stock_index_bars_daily",
+            pre_day,
+            secondary_source="qdc",
+        )
+        assert res_pre.mismatched_fields == {}
+        # Post-cutoff (2026-01-05): both 000688.SH and 000849.SH are checked strictly
+        post_day = date(2026, 1, 5)
+        res_post = cross_source_check(
+            df_pre.assign(trade_date=post_day),
+            df_pre_qdc.assign(trade_date=post_day),
+            "cn_stock_index_bars_daily",
+            post_day,
+            secondary_source="qdc",
+        )
+        assert set(res_post.mismatched_fields) == {
+            "open",
+            "high",
+            "low",
+            "volume",
+            "amount",
+        }
 
 
 class TestCrossSourceCheckAggregate:
@@ -1543,3 +1656,133 @@ class TestBseOldCodeCrossCheckAlignment:
             secondary_source="amazingdata",
         )
         assert set(res_post.mismatched_fields) == {"volume"}
+
+    def test_etf_adjfactor_override_inherits_prev_day_on_zero_volume(self, tmp_path):
+        from data.ingestion import _apply_field_overrides
+        from data.raw import save_raw
+        from data.storage_ops import write_parquet_atomic
+
+        prev_day = date(2026, 11, 19)
+        trade_day = date(2026, 11, 20)
+        prev_asset = pd.DataFrame(
+            {
+                "ticker": ["510090.SH", "510300.SH"],
+                "trade_date": [prev_day, prev_day],
+                "open": [2.0, 4.0],
+                "high": [2.0, 4.0],
+                "low": [2.0, 4.0],
+                "close": [2.0, 4.0],
+                "volume": pd.Series([100, 1000], dtype="Int64"),
+                "amount": [200.0, 4000.0],
+                "adjfactor": [1.35, 1.25],
+                "turnover": [float("nan"), float("nan")],
+                "suspend": [False, False],
+                "is_limit_up": [False, False],
+                "is_limit_down": [False, False],
+                "quality_flag": [0, 0],
+            }
+        )
+        write_parquet_atomic(
+            prev_asset,
+            tmp_path / "asset" / "cn_etf_bars_daily" / f"{prev_day:%Y-%m-%d}.parquet",
+            table="cn_etf_bars_daily",
+            source_tag="qdc",
+        )
+        ts_raw = pd.DataFrame(
+            {
+                "ts_code": ["510300.SH"],
+                "trade_date": [trade_day.strftime("%Y%m%d")],
+                "open": [4.0],
+                "high": [4.0],
+                "low": [4.0],
+                "close": [4.0],
+                "vol": [10.0],
+                "amount": [4.0],
+                "adj_factor": [1.26],
+            }
+        )
+        save_raw(ts_raw, "tushare", "cn_etf_bars_daily", trade_day, tmp_path)
+
+        primary_df = pd.DataFrame(
+            {
+                "ticker": ["510090.SH", "510300.SH"],
+                "trade_date": [trade_day, trade_day],
+                "close": [2.0, 4.0],
+                "volume": pd.Series([0, 1000], dtype="Int64"),
+                "amount": [0.0, 4000.0],
+                "adjfactor": [1.0, 1.0],
+            }
+        )
+        primary_df.attrs["synthetic_adjfactor"] = True
+        merged = _apply_field_overrides(
+            primary_df,
+            "qdc",
+            "cn_etf_bars_daily",
+            trade_day,
+            data_root=tmp_path,
+            from_raw=True,
+        )
+        assert merged["adjfactor"].tolist() == pytest.approx([1.35, 1.26])
+        assert merged.attrs.get("synthetic_adjfactor") is False
+
+    def test_etf_cross_check_min_abs_diff_filters_small_rounding_noise(self):
+        df_a = pd.DataFrame(
+            {
+                "ticker": ["517170.SH", "510300.SH"],
+                "trade_date": [date(2025, 5, 28)] * 2,
+                "close": [0.87, 4.0],
+                "volume": [400, 1000000],
+                "amount": [347.4, 4000000.0],
+            }
+        )
+        df_b = df_a.copy()
+        df_b.loc[0, "amount"] = (
+            347.0  # Tushare 千元保留 3 位小数带来的 0.4 元小额尾差应豁免
+        )
+        res = cross_source_check(
+            df_a,
+            df_b,
+            "cn_etf_bars_daily",
+            date(2025, 5, 28),
+            secondary_source="tushare",
+        )
+        assert res.mismatched_fields == {}
+
+        # 大额真实差异（>0.1% 且 >1 元）仍严格报出
+        df_b.loc[1, "amount"] = 4020000.0
+        res_big = cross_source_check(
+            df_a,
+            df_b,
+            "cn_etf_bars_daily",
+            date(2025, 5, 28),
+            secondary_source="tushare",
+        )
+        assert set(res_big.mismatched_fields) == {"amount"}
+
+        # 2012 年 QDC 整百股截断尾差（<=100 股）豁免，2013 年起不再豁免
+        df_2012_a = pd.DataFrame(
+            {
+                "ticker": ["159906.SZ"],
+                "trade_date": [date(2012, 7, 31)],
+                "close": [0.75],
+                "volume": [6800],
+                "amount": [5162.25],
+            }
+        )
+        df_2012_b = df_2012_a.assign(volume=[6899])
+        res_2012 = cross_source_check(
+            df_2012_a,
+            df_2012_b,
+            "cn_etf_bars_daily",
+            date(2012, 7, 31),
+            secondary_source="tushare",
+        )
+        assert res_2012.mismatched_fields == {}
+        res_2013 = cross_source_check(
+            df_2012_a.assign(trade_date=date(2013, 1, 4)),
+            df_2012_b.assign(trade_date=date(2013, 1, 4)),
+            "cn_etf_bars_daily",
+            date(2013, 1, 4),
+            secondary_source="tushare",
+        )
+        assert set(res_2013.mismatched_fields) == {"volume"}

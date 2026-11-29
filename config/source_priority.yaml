@@ -144,6 +144,7 @@ cn_etf_bars_daily:
   field_override:
     volume: amazingdata   # QDC tdx_mootdx 按整百股截断，成交量以 AD 为准（2012 年无 AD raw 时自动保留 QDC）
     amount: amazingdata   # QDC 早年存在 float32/整数元舍入，成交额以 AD 为准（2012 年无 AD raw 时自动保留 QDC）
+    adjfactor: tushare  # QDC 与 AD 均不带 ETF 复权因子，统一由 Tushare fund_adj 补齐（零成交日沿用前值）
 
 cn_etf_bars_minute:
   priority: [qdc, amazingdata]
@@ -251,6 +252,34 @@ cross_check:
       000170.SH: [close, high, low, volume, amount]  # 跨境指数：交易日历/汇率/收盘时间差异
       000867.SH: [close, high, low, volume, amount]  # 跨境指数
       000869.SH: [close, high, low, volume, amount]  # 跨境指数
+      000139.SH: [volume]          # Tushare raw.vol 为十万股单位，成交量差 1000x；amount 仍全期严检
+      399290.SZ: [volume]          # Tushare raw.vol 为万股单位，成交量差 100x；amount 仍全期严检
+      399307.SZ: [volume]          # Tushare raw.vol 为万股单位，成交量差 100x；amount 仍全期严检
+      399413.SZ: [volume]          # Tushare raw.vol 为万股单位，成交量差 100x；amount 仍全期严检
+      "2012-01-01..2016-12-31":
+        399005.SZ: [volume, amount]  # 中小100 2016-12-07 前 SF/QDC 全市场口径 vs TS/AD 成份股口径，2017 起恢复全量比对
+      "2019-07-22..2025-04-30":
+        000688.SH: [high, low, volume, amount]  # 科创50 2025-05 前 SF/TS 成份股口径 vs QDC/AD 科创板全市场口径及 15s 极值差，2025-05 起全量对齐
+      "2021-11-22..2025-12-31":
+        # 2026-01 前 QDC 对下列中证/上证及跨境指数使用 1 分钟首根线开盘/高低价，跳空日较官方集合竞价差异 >0.5%；2026 起切官方源恢复比对
+        000170.SH: [open]
+        000867.SH: [open]
+        000869.SH: [open]
+        000823.SH: [open, high, low]
+        000847.SH: [open, high, low]
+        000849.SH: [open, high, low]
+        000851.SH: [open, high, low]
+        000853.SH: [open, high, low]
+        000854.SH: [open, high, low]
+        000855.SH: [open, high, low]
+        000856.SH: [open, high, low]
+        000857.SH: [open, high, low]
+        000858.SH: [open, high, low]
+        000860.SH: [open, high, low]
+        000863.SH: [open, high, low]
+        000865.SH: [open, high, low]
+        000891.SH: [open, high, low]
+        000974.SH: [open, high, low]
   # 按资产子类分级容差（按 YAML 顺序匹配，bond/cross_border 先于 equity 兜底）
   tolerance_overrides:
     cn_stock_fundamental:
@@ -277,5 +306,19 @@ cross_check:
       equity:
         prefixes: ["000", "399", "899", "93", "97", "98", "47", "48"]
         price: 0.05
+        open: {value: 0.005, mode: relative}   # 万点股指按 0.5% 相对容差比对开盘/盘中极值，避免 0.05 绝对点位在 15s 快照下误报
+        high: {value: 0.005, mode: relative}
+        low: {value: 0.005, mode: relative}
         volume: 0.005
         amount: 0.005
+      "2012-01-01..2022-08-31":
+        equity:
+          # 2022-09 前 AD 历史收盘存在集合竞价前/两位舍入微差（<=0.3%），按 0.5% 相对容差校验；2022-09 起恢复 0.05 绝对容差
+          close: {value: 0.005, mode: relative}
+    cn_etf_bars_daily:
+      etf:
+        suffixes: [".SH", ".SZ"]
+        amount: {value: 0.001, mode: relative, min_abs_diff: 1.0}  # Tushare 千元保留 3 位小数（1 元精度），小额成交尾差 <=1 元豁免，仍按 0.1% 严检大额差异
+      "2012-01-01..2012-12-31":
+        etf:
+          volume: {value: 0.001, mode: relative, min_abs_diff: 100.0}  # 2012 年无 AD raw，QDC 整百股截断 vs Tushare 精确股数尾差 <=100 股豁免

@@ -18,7 +18,7 @@
 | `cn_stock_index_bars_daily` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
 | `cn_etf_bars_daily` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
 
-> 备注：以上 9 张已落盘 `$QUANT_DATA_ROOT/asset/` 表均已通过 Pandera Schema 校验且在 `catalog.duckdb` 注册可读；其余 42 张规范表尚未入库 `asset/`。其中 `cn_stock_fundamental`（QDC 主源完整，与 Tushare `pb`/`float_shares` 口径尚待核对）与 `cn_stock_index_bars_daily`（部分指数与 QDC 口径差异待进一步收口）如有严格跨源一致性要求，使用前需留意对应交叉校验日志。
+> 备注：以上 9 张已落盘 `$QUANT_DATA_ROOT/asset/` 表均已通过 Pandera Schema 校验且在 `catalog.duckdb` 注册可读；其余 42 张规范表尚未入库 `asset/`。针对 `cn_stock_fundamental`、`cn_stock_index_bars_daily`、`cn_stock_daily_status`、`cn_stock_corporate_actions`、`cn_etf_bars_daily` 5 张表已完成全量核查、数据修复与跨源口径收口（详见 [config/source_priority.yaml](../../../../config/source_priority.yaml) 的分层容差与口径豁免规则）：`cn_stock_daily_status`（Tushare `3,610/3,613 silent`）、`cn_stock_corporate_actions`（已修复退市股重复记录，QDC `silent` / 备源 `WARNING <0.5%`）与 `cn_etf_bars_daily`（已全量补齐 Tushare `adjfactor`，Tushare `3,609/3,613 silent`）均已对齐可用；`cn_stock_fundamental` 与 `cn_stock_index_bars_daily` 的已知源间口径差异已配置显式豁免与分级容差，使用前如需关注历史异常个例可查阅 `$QUANT_DATA_ROOT/cross_check/` 日志。
 
 ## 文档导航
 
