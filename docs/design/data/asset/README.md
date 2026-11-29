@@ -4,6 +4,22 @@
 
 本目录记录 `$QUANT_DATA_ROOT/asset/` 下 **51 张规范表**（47 张 A 股域表 + 4 张期货表）的完整字段 Schema、主键约束、分区策略、数据源仲裁与交叉校验说明（`factors/` 另见 [factor/storage.md](../../research/factor/storage.md)）。
 
+## 已拉取资产状态登记（统计日期：2026-11-29）
+
+| 已拉取资产 | 状态 | 更新到哪一天 |
+|---|---|---|
+| `cn_calendar` | 可用 | 2027-12-31（同步至 2026-11-27，含 `SSE.parquet`） |
+| `cn_stock_basic` | 可用 | 2026-11-20（`list_date` 至 2026-11-17） |
+| `cn_stock_bars_daily` | 可用 | 2026-11-27（1990-12-19 起，8,773 交易日无缺口） |
+| `cn_stock_bars_minute` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
+| `cn_stock_fundamental` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
+| `cn_stock_daily_status` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
+| `cn_stock_corporate_actions` | 可用 | 2026-11-20（`ex_date` 1991-02-26 起，69,843 条） |
+| `cn_stock_index_bars_daily` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
+| `cn_etf_bars_daily` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
+
+> 备注：以上 9 张已落盘 `$QUANT_DATA_ROOT/asset/` 表均已通过 Pandera Schema 校验且在 `catalog.duckdb` 注册可读；其余 42 张规范表尚未入库 `asset/`。其中 `cn_stock_fundamental`（QDC 主源完整，与 Tushare `pb`/`float_shares` 口径尚待核对）与 `cn_stock_index_bars_daily`（部分指数与 QDC 口径差异待进一步收口）如有严格跨源一致性要求，使用前需留意对应交叉校验日志。
+
 ## 文档导航
 
 | 文档 | 覆盖域 | 表数 | 规范表清单 |

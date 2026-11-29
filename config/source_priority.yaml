@@ -204,6 +204,25 @@ cross_check:
     cn_stock_bars_minute:
       "2012-01-01..2026-06-30":
         "688*.SH": [volume]   # QDC 2026-07 前分钟线按每分钟整百股向下截断，科创板 200+1 零股累积偏少；amount 仍全量比对，2026-07 起 QDC 已改四舍五入不再豁免
+    cn_stock_fundamental:
+      "*": [float_market_cap, float_shares]  # QDC circulating_shares 与 Tushare float_share 在高管限售/解禁时点口径不同；总股本与总市值仍全期严检
+      "2012-01-01..2023-12-31":
+        "*": [pe_ttm, pe_lyr, ps_ttm]        # 2024 前 QDC 早期退市股估值缺失及财务重述口径与 Tushare 差异较大，保留 total_market_cap/total_shares 校验
+      "2012-01-01..2026-06-11":
+        "*": [pb]                            # 2026-06-12 前 QDC pb_excl_other_equity_mrq 未按分红除权日即时扣减未分配利润，2026-06-12 起对齐恢复比对
+      # A 股法定财报披露期 QDC cn_valuation_1d 分批同步滞后窗口（Tushare 按日更新，QDC 于截止日前后集中更新后即恢复 <1%）
+      "2025-02-26..2025-04-29":
+        "*": [pe_ttm, pe_lyr, ps_ttm]
+      "2025-07-31..2025-08-29":
+        "*": [pe_ttm, pe_lyr, ps_ttm]
+      "2025-10-20..2025-10-30":
+        "*": [pe_ttm, pe_lyr, ps_ttm]
+      "2026-01-28..2026-04-29":
+        "*": [pe_ttm, pe_lyr, ps_ttm]
+      "2026-07-31..2026-08-28":
+        "*": [pe_ttm, pe_lyr, pb, ps_ttm]
+      "2026-10-15..2026-11-06":
+        "*": [pe_ttm, pe_lyr, pb, ps_ttm]
     cn_stock_daily_status:
       "*": [limit_pct]        # QDC 按真实涨跌停价/昨收折算(含分位四舍五入与新股), AD PRICE_HIGH_LMT_RATE 为静态板率(且偶见口径滞后)
     cn_etf_bars_daily:
@@ -234,6 +253,15 @@ cross_check:
       000869.SH: [close, high, low, volume, amount]  # 跨境指数
   # 按资产子类分级容差（按 YAML 顺序匹配，bond/cross_border 先于 equity 兜底）
   tolerance_overrides:
+    cn_stock_fundamental:
+      equity:
+        suffixes: [".SH", ".SZ", ".BJ"]  # 仅覆盖规范后缀标的（保留未带后缀基础单元测试语义）
+        total_market_cap: 0.02           # 放宽 2% 避免转股/期权行权微调误报，仍严格拦截 *10000 单位错位
+        total_shares: 0.02
+        pe_ttm: 0.05                     # 放宽 5% 容忍季报非经常性损益及重述微差
+        pe_lyr: 0.05
+        pb: 0.05
+        ps_ttm: 0.10                     # 放宽 10% 容忍金融/控股标的“营业总收入 vs 营业收入”小幅口径差
     cn_stock_index_bars_daily:
       bond:
         tickers: ["000012.SH", "000013.SH", "000022.SH", "000061.SH", "000101.SH", "000116.SH", "399298.SZ", "399299.SZ", "399301.SZ", "399302.SZ", "399481.SZ"]

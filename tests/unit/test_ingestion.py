@@ -1309,6 +1309,93 @@ class TestDailyStatusAndFundamentalCrossCheckFixes:
         assert set(res.mismatched_fields) == {"pe_ttm"}
         assert res.mismatched_fields["pe_ttm"].sample_tickers == ["000002.SZ"]
 
+    def test_fundamental_tiered_tolerances_and_exemptions(self):
+        # Suffixed A-share tickers use cn_stock_fundamental overrides; bare tickers stay at base.
+        assert tolerance_for(
+            "total_market_cap", asset_type="cn_stock_fundamental", ticker="600519.SH"
+        ) == (0.02, "relative")
+        assert tolerance_for(
+            "total_shares", asset_type="cn_stock_fundamental", ticker="000001.SZ"
+        ) == (0.02, "relative")
+        assert tolerance_for(
+            "pe_ttm", asset_type="cn_stock_fundamental", ticker="600519.SH"
+        ) == (0.05, "relative")
+        assert tolerance_for(
+            "ps_ttm", asset_type="cn_stock_fundamental", ticker="600519.SH"
+        ) == (0.10, "relative")
+        assert tolerance_for("pe_ttm") == (0.02, "relative")
+
+        clean_day = date(2026, 11, 20)
+        df_qdc = pd.DataFrame(
+            {
+                "ticker": ["600519.SH", "000001.SZ"],
+                "trade_date": [clean_day, clean_day],
+                "total_market_cap": [2.0e12, 2.0e11],
+                "float_market_cap": [2.0e12, 1.8e11],
+                "total_shares": [1.25e9, 1.9e10],
+                "float_shares": [1.25e9, 1.7e10],
+                "pe_ttm": [20.0, 6.0],
+                "pe_lyr": [21.0, 6.5],
+                "pb": [5.0, 0.5],
+                "ps_ttm": [8.0, 1.5],
+            }
+        )
+        # Inside configured tolerances (1% cap/shares, 3% pe, 7% ps) + exempted float_* -> silent
+        df_ts_ok = df_qdc.copy()
+        df_ts_ok.loc[0, "total_market_cap"] *= 1.01
+        df_ts_ok.loc[0, "total_shares"] *= 1.01
+        df_ts_ok.loc[0, "pe_ttm"] *= 1.03
+        df_ts_ok.loc[0, "ps_ttm"] *= 1.07
+        df_ts_ok.loc[1, "float_market_cap"] *= 1.50
+        df_ts_ok.loc[1, "float_shares"] *= 1.50
+        res_ok = cross_source_check(
+            df_qdc,
+            df_ts_ok,
+            "cn_stock_fundamental",
+            clean_day,
+            secondary_source="tushare",
+        )
+        assert res_ok.mismatched_fields == {}
+        assert respond(res_ok) == "silent"
+
+        # Post-2026-06-12 pb > 5% and total_shares > 2% must still be flagged
+        df_ts_bad = df_ts_ok.copy()
+        df_ts_bad.loc[0, "pb"] *= 1.08
+        df_ts_bad.loc[0, "total_shares"] *= 1.05
+        res_bad = cross_source_check(
+            df_qdc,
+            df_ts_bad,
+            "cn_stock_fundamental",
+            clean_day,
+            secondary_source="tushare",
+        )
+        assert set(res_bad.mismatched_fields) == {"pb", "total_shares"}
+
+        # Pre-2026-06-12 pb is exempted, while total_shares > 2% is still checked
+        pre_pb_day = date(2025, 7, 1)
+        res_pre_pb = cross_source_check(
+            df_qdc.assign(trade_date=pre_pb_day),
+            df_ts_bad.assign(trade_date=pre_pb_day),
+            "cn_stock_fundamental",
+            pre_pb_day,
+            secondary_source="tushare",
+        )
+        assert set(res_pre_pb.mismatched_fields) == {"total_shares"}
+
+        # Q3 filing batch-sync window (2026-10-15..2026-11-06) exempts valuation ratios,
+        # while total_shares remains active.
+        lag_day = date(2026, 11, 2)
+        df_ts_lag = df_ts_bad.assign(trade_date=lag_day).copy()
+        df_ts_lag.loc[0, "pe_ttm"] *= 1.50
+        res_lag = cross_source_check(
+            df_qdc.assign(trade_date=lag_day),
+            df_ts_lag,
+            "cn_stock_fundamental",
+            lag_day,
+            secondary_source="tushare",
+        )
+        assert set(res_lag.mismatched_fields) == {"total_shares"}
+
     def test_synthetic_adjfactor_is_skipped_while_real_adjfactor_is_checked(self):
         from data.normalizers import normalize
 
