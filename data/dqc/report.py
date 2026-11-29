@@ -27,7 +27,7 @@ from data.quarantine import QUARANTINE_ROOT
 from data.storage_ops import (
     PARQUET_WRITE_CONFIG,
     FileLock,
-    is_monthly_partition,
+    is_multi_date_partition,
     partition_path,
 )
 from data.storage_schema import PARTITION_PATHS, resolve_table_name
@@ -697,38 +697,40 @@ def build_reference_overrides(
                     pd.to_datetime(ca_df["ex_date"]).dt.strftime("%Y-%m-%d").unique()
                 )
 
+    prev_stats = load_prev_day_stats(root, canonical, data_date)
+
     if canonical in _STOCK_UNIVERSE_TABLES:
-        ind = next(
+        basic = next(
             (
                 p
                 for p in (
-                    root / "asset" / "cn_stock_industry" / "industry.parquet",
-                    root / "asset" / "reference" / "industry.parquet",
+                    root / "asset" / "cn_stock_basic" / "stock_basic.parquet",
+                    root / "asset" / "reference" / "stock_basic.parquet",
                 )
                 if p.exists()
             ),
             None,
         )
-        if ind is not None:
-            ind_df = pd.read_parquet(ind)
-            if "ticker" in ind_df.columns:
-                overrides["universe"] = sorted(set(ind_df["ticker"].astype(str)))
+        if basic is not None:
+            tickers = _active_tickers_from_basic(basic, data_date)
+            if tickers:
+                overrides["universe"] = tickers
         if "universe" not in overrides:
-            basic = next(
+            ind = next(
                 (
                     p
                     for p in (
-                        root / "asset" / "cn_stock_basic" / "stock_basic.parquet",
-                        root / "asset" / "reference" / "stock_basic.parquet",
+                        root / "asset" / "cn_stock_industry" / "industry.parquet",
+                        root / "asset" / "reference" / "industry.parquet",
                     )
                     if p.exists()
                 ),
                 None,
             )
-            if basic is not None:
-                tickers = _active_tickers_from_basic(basic, data_date)
-                if tickers:
-                    overrides["universe"] = tickers
+            if ind is not None:
+                ind_df = pd.read_parquet(ind)
+                if "ticker" in ind_df.columns:
+                    overrides["universe"] = sorted(set(ind_df["ticker"].astype(str)))
 
         if canonical == "cn_stock_bars_daily":
             fund_path = partition_path("cn_stock_fundamental", data_date, root)
@@ -790,10 +792,13 @@ def build_reference_overrides(
                             set(prev["ticker"].astype(str))
                         )
     elif canonical == "cn_stock_index_bars_daily":
-        idx_basic = root / "asset" / "cn_stock_index_basic" / "index_basic.parquet"
-        tickers = _active_tickers_from_basic(idx_basic, data_date)
-        if tickers:
-            overrides["universe"] = tickers
+        if prev_stats.get("tickers"):
+            overrides["universe"] = list(prev_stats["tickers"])
+        else:
+            idx_basic = root / "asset" / "cn_stock_index_basic" / "index_basic.parquet"
+            tickers = _active_tickers_from_basic(idx_basic, data_date)
+            if tickers:
+                overrides["universe"] = tickers
 
     template = PARTITION_PATHS.get(canonical)
     if template and ("{date}" in template or "{month}" in template):
@@ -802,12 +807,14 @@ def build_reference_overrides(
             col_names = set(pq.read_schema(target).names)
             if {"ticker", "adjfactor"} <= col_names:
                 stored = pd.read_parquet(target)
-                if is_monthly_partition(canonical) and "trade_date" in stored.columns:
+                if (
+                    is_multi_date_partition(canonical)
+                    and "trade_date" in stored.columns
+                ):
                     td = pd.to_datetime(stored["trade_date"], errors="coerce").dt.date
                     stored = stored[td == data_date].reset_index(drop=True)
                 overrides["previous_adjfactor"] = stored
 
-    prev_stats = load_prev_day_stats(root, canonical, data_date)
     if prev_stats:
         overrides["prev_row_count"] = prev_stats.get("row_count", 0)
         overrides["prev_tickers"] = prev_stats.get("tickers", [])

@@ -414,7 +414,7 @@ class TestSourcePriorityConfig:
             "tushare": 3,
         }
         daily_history_primary_overrides = {"cn_stock_fundamental", "cn_etf_bars_daily"}
-        static_metadata_primary = {"cn_stock_basic"}
+        static_metadata_primary = {"cn_stock_basic", "cn_stock_index_basic"}
         for table, entry in cfg.items():
             if table == "cross_check":
                 continue

@@ -42,16 +42,16 @@ cn_stock_corporate_actions:
 
 # --- 3. 股票指数 / 行业 / 概念 (4) ---
 cn_stock_index_basic:
-  priority: [straightflush, qdc, amazingdata]
+  priority: [tushare, qdc, straightflush]  # Tushare index_basic 覆盖 6 市场全历史指数档案；QDC(申万)与 SF(a-share-index，已剔除 .TI)作备源校验
 
 cn_stock_index_bars_daily:
   priority: [straightflush, qdc, amazingdata, tushare]  # 注：实测 QDC 与 SF 在 399001/399006 同为全市场量额且 QDC 缺 .BJ 指数与盘后时效，维持 SF 主源；接入 Tushare index_daily 作四源校验/补缺
 
 cn_stock_industry:
-  priority: [straightflush, qdc, amazingdata]
+  priority: [qdc, tushare]  # QDC 融合申万(cn_sw_index)与通达信(cn_industry_tdx)两套体系；Tushare index_member_all 作申万校验源
 
 cn_stock_index_weights:
-  priority: [qdc, amazingdata]
+  priority: [qdc, tushare]  # QDC cn_index_cons 覆盖 2005~2026 核心宽基成分与权重；Tushare index_weight 作交叉校验
 
 # --- 4. 个股基本面 PIT 财务数据 (7) ---
 cn_stock_fundamental_income:
@@ -206,11 +206,13 @@ cross_check:
     adjfactor: 1.0e-6
     pe_pb: 0.02
     default: 0.001
-  # 剥离跳过列表（支持通配符）：已知单源独家指数（如 SF .TI 概念指数、899 北交所细分）不参与跨源交叉校验
+  # 剥离跳过列表（支持通配符）：已丢弃同花顺 .TI 指数，及已知单源独家细分（899 北交所细分）不参与跨源交叉校验
   skip_tickers:
+    cn_stock_index_basic: ["*.TI"]
     cn_stock_index_bars_daily: ["*.TI", "899*.BJ"]
   # 兼容旧后缀配置（与 skip_tickers 自动合并）
   skip_suffixes:
+    cn_stock_index_basic: [".TI"]
     cn_stock_index_bars_daily: [".TI"]
   # 显式口径豁免：已知跨源统计口径差异字段不计入不一致
   exemptions:

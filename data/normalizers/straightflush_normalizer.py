@@ -2,7 +2,8 @@
 
 映射规则：
 * ``thscode`` -> ``ticker``（裸代码按前缀补全交易所后缀）。
-* 指数过滤：``dataset == "index"`` 时直接抛弃同花顺自编指数（``*.TI``），仅保留交易所/指数公司权威指数。
+* 指数过滤：``dataset in {"index", "index_basic"}`` 时均直接抛弃同花顺自编指数（``*.TI``），
+  仅保留交易所/指数公司权威指数；``index_basic`` 按后缀推断 ``category``/``publisher``。
 * 指数后缀对齐：对 ``000xxx.CSI``（上交所同步发布的中证指数，如 ``000510.CSI``、``000860.CSI``）
   在不与既有 ``.SH`` 代码冲突的前提下统一映射为 ``.SH``，对齐 QDC 与 AmazingData。
 * ``date_ms``（``Asia/Shanghai`` 毫秒时间戳）-> ``trade_date``（``datetime.date``）。
@@ -17,11 +18,17 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from core.asset_rules import validate_equity_ticker, validate_stock_ticker
+from core.asset_rules import (
+    PREFIX_EXCHANGE,
+    validate_equity_ticker,
+    validate_index_ticker,
+    validate_stock_ticker,
+)
 from data.normalizers import (
     SOURCE_COLUMN_MAP,
     _coerce_and_finalize_bars,
@@ -35,7 +42,15 @@ from data.normalizers import (
 __all__ = ["normalize"]
 
 _SUPPORTED_DATASETS = frozenset(
-    {"stock", "stock_basic", "corporate_actions", "etf", "index", "calendar"}
+    {
+        "stock",
+        "stock_basic",
+        "index_basic",
+        "corporate_actions",
+        "etf",
+        "index",
+        "calendar",
+    }
 )
 
 _SSE_CSI_INDEX_RE = re.compile(r"^(000\d{3})\.CSI$")
@@ -62,6 +77,50 @@ _STOCK_BASIC_COLUMNS: list[str] = [
     "is_hs",
     "old_code",
 ]
+
+_INDEX_BASIC_COLUMNS: list[str] = [
+    "ticker",
+    "name",
+    "category",
+    "publisher",
+    "base_date",
+    "base_point",
+    "list_date",
+]
+
+_SUFFIX_INDEX_META: dict[str, tuple[str, str | None]] = {
+    "CSI": ("中证指数", "中证指数有限公司"),
+    "SH": ("上证指数", "上海证券交易所"),
+    "SZ": ("深证指数", "深圳证券交易所"),
+    "BJ": ("北证指数", "北京证券交易所"),
+    "CNI": ("国证指数", "深圳证券信息有限公司"),
+    "SI": ("申万指数", "申万宏源研究所"),
+    "CI": ("中信指数", "中信证券"),
+}
+
+
+def _clean_nullable_str(series: pd.Series) -> pd.Series:
+    def _clean_one(v: Any) -> str | None:
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+        s = str(v).strip()
+        if not s or s.lower() in {"none", "nan", "<na>", "nat"}:
+            return None
+        return s
+
+    return series.map(_clean_one)
+
+
+def _safe_sf_index_ticker(val: Any) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = str(val).strip()
+    if not s:
+        return ""
+    if "." in s:
+        return s
+    ex = PREFIX_EXCHANGE.get(s[:2])
+    return f"{s}.{ex}" if ex else s
 
 
 def _normalize_calendar(raw_df: pd.DataFrame) -> pd.DataFrame:
@@ -134,6 +193,99 @@ def _normalize_stock_basic(raw_df: pd.DataFrame) -> pd.DataFrame:
         df.reindex(columns=_STOCK_BASIC_COLUMNS)
         .drop_duplicates(subset=["ticker"])
         .sort_values("ticker")
+        .reset_index(drop=True)
+    )
+
+
+def _normalize_index_basic(raw_df: pd.DataFrame) -> pd.DataFrame:
+    if raw_df.empty:
+        out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+        out["base_point"] = pd.Series(dtype="float64")
+        return out
+
+    df = raw_df.copy()
+    if "thscode" in df.columns:
+        raw_codes = df["thscode"].map(_safe_sf_index_ticker)
+    elif "ticker" in df.columns:
+        raw_codes = df["ticker"].map(_safe_sf_index_ticker)
+    else:
+        raise ValueError("straightflush index_basic raw_df missing 'thscode'/'ticker'")
+
+    existing = set(raw_codes)
+    tickers = raw_codes.map(
+        lambda t: (
+            f"{m.group(1)}.SH"
+            if (m := _SSE_CSI_INDEX_RE.match(t)) and f"{m.group(1)}.SH" not in existing
+            else t
+        )
+    )
+
+    names = _clean_nullable_str(
+        df["name"] if "name" in df.columns else pd.Series(None, index=df.index)
+    )
+    suffixes = tickers.map(lambda t: t.rsplit(".", 1)[-1] if "." in t else "")
+    inferred_cats = suffixes.map(
+        lambda s: _SUFFIX_INDEX_META.get(s, ("其他指数", None))[0]
+    )
+    inferred_pubs = suffixes.map(
+        lambda s: _SUFFIX_INDEX_META.get(s, ("其他指数", None))[1]
+    )
+
+    if "category" in df.columns:
+        raw_cats = _clean_nullable_str(df["category"])
+        cats = raw_cats.where(raw_cats.notna(), inferred_cats)
+    else:
+        cats = inferred_cats
+
+    if "publisher" in df.columns:
+        raw_pubs = _clean_nullable_str(df["publisher"])
+        pubs = raw_pubs.where(raw_pubs.notna(), inferred_pubs)
+    else:
+        pubs = inferred_pubs
+
+    base_dates = (
+        _safe_date_series(df["base_date"])
+        if "base_date" in df.columns
+        else pd.Series(None, index=df.index, dtype="object")
+    )
+    base_points = (
+        pd.to_numeric(df["base_point"], errors="coerce").astype("float64")
+        if "base_point" in df.columns
+        else pd.Series(np.nan, index=df.index, dtype="float64")
+    )
+    base_points = base_points.where(base_points > 0, np.nan)
+    list_dates = (
+        _safe_date_series(df["list_date"])
+        if "list_date" in df.columns
+        else pd.Series(None, index=df.index, dtype="object")
+    )
+
+    valid = (
+        tickers.map(validate_index_ticker).fillna(False)
+        & ~tickers.astype(str).str.endswith(".TI")
+        & names.notna()
+        & cats.notna()
+    )
+    if not valid.any():
+        out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+        out["base_point"] = pd.Series(dtype="float64")
+        return out
+
+    out = pd.DataFrame(
+        {
+            "ticker": tickers.loc[valid].values,
+            "name": names.loc[valid].values,
+            "category": cats.loc[valid].values,
+            "publisher": pubs.loc[valid].values,
+            "base_date": base_dates.loc[valid].values,
+            "base_point": base_points.loc[valid].values,
+            "list_date": list_dates.loc[valid].values,
+        }
+    )
+    return (
+        out.reindex(columns=_INDEX_BASIC_COLUMNS)
+        .drop_duplicates(subset=["ticker"], keep="first")
+        .sort_values("ticker", kind="mergesort")
         .reset_index(drop=True)
     )
 
@@ -252,6 +404,8 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
         return _normalize_calendar(raw_df)
     if dataset == "stock_basic":
         return _normalize_stock_basic(raw_df)
+    if dataset == "index_basic":
+        return _normalize_index_basic(raw_df)
     if dataset == "corporate_actions":
         return _normalize_corporate_actions(raw_df)
 

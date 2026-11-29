@@ -5,7 +5,7 @@
 * HTTP 429 / 5xx 及业务码 ``4001/5001/5002/5003`` 触发可重试异常。
 * A 股日线显式传入 ``adjust="none"``（接口默认前复权），保证拉取未复权原始价。
 * ``/api/*/historical-batch`` 单次最多传 10 个 ``thscode``，时间参数为 ``Asia/Shanghai`` 毫秒时间戳。
-* ``stock_basic`` 通过 ``/api/meta/tickers/list`` 分页拉取 A 股基础档案；
+* ``stock_basic`` 与 ``index_basic`` 通过 ``/api/meta/tickers/list`` 分页拉取基础档案；
   ``corporate_actions`` 通过 ``/api/dump/market-dumps/adjustment-factors/download-url`` 拉取全历史除权除息文件。
 """
 
@@ -49,6 +49,7 @@ _EMPTY_BUSINESS_CODES = frozenset({3001, 3002})
 _SUPPORTED_DATASETS = [
     "stock",
     "stock_basic",
+    "index_basic",
     "corporate_actions",
     "etf",
     "index",
@@ -60,6 +61,7 @@ _SUPPORTED_DATASETS = [
 _META_DATASET_MAP: dict[str, str] = {
     "stock": "a-share",
     "stock_basic": "a-share",
+    "index_basic": "a-share-index",
     "etf": "fund-etf",
     "index": "a-share-index",
     "futures": "futures",
@@ -243,6 +245,8 @@ class StraightFlushAdapter(SourceAdapter):
             df = self._fetch_calendar(trade_date)
         elif dataset == "stock_basic":
             df = self._fetch_stock_basic()
+        elif dataset == "index_basic":
+            df = self._fetch_meta_list("a-share-index")
         elif dataset == "corporate_actions":
             df = self._fetch_corporate_actions(trade_date)
         else:
@@ -296,14 +300,14 @@ class StraightFlushAdapter(SourceAdapter):
             watermark=trade_date.strftime("%Y%m%d"),
         )
 
-    def _fetch_stock_basic(self) -> pd.DataFrame:
+    def _fetch_meta_list(self, asset_type: str) -> pd.DataFrame:
         items: list[dict[str, Any]] = []
         offset = 0
         while True:
             payload = self._request_json(
                 "/api/meta/tickers/list",
                 params={
-                    "asset_type": "a-share",
+                    "asset_type": asset_type,
                     "limit": _TICKER_LIST_PAGE_LIMIT,
                     "offset": offset,
                 },
@@ -317,6 +321,9 @@ class StraightFlushAdapter(SourceAdapter):
         if self._symbols and "thscode" in df.columns:
             df = df[df["thscode"].isin(self._symbols)].reset_index(drop=True)
         return df
+
+    def _fetch_stock_basic(self) -> pd.DataFrame:
+        return self._fetch_meta_list("a-share")
 
     def _fetch_corporate_actions(self, trade_date: date) -> pd.DataFrame:
         payload = self._request_json(

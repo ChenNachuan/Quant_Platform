@@ -44,7 +44,7 @@ from data.dqc.severity import (
 )
 from data.quarantine import save_quarantine
 from data.storage_ops import (
-    is_monthly_partition,
+    is_multi_date_partition,
     normalize_missing_floats,
     partition_path,
     upsert_parquet_atomic,
@@ -717,7 +717,7 @@ def ingest_with_dqc(
         if target_path is not None
         else _landing_path(table, data_date, data_root)
     )
-    if target_path is None and is_monthly_partition(canonical):
+    if target_path is None and is_multi_date_partition(canonical):
         upsert_parquet_atomic(
             validated,
             path,

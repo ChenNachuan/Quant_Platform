@@ -2,7 +2,8 @@
 
 映射规则：
 * 代码后缀：``.XSHG -> .SH``、``.XSHE -> .SZ``、``.XBSE -> .BJ``，裸代码按前缀补全。
-  其中 ``cn_dividend``（``corporate_actions``）、``daily_status`` 与 ``stock`` 的北交所错缀修复为 ``.BJ``。
+  其中 ``cn_dividend``（``corporate_actions``）、``daily_status``、``stock``、``industry`` 与
+  ``index_weights`` 的北交所错缀修复为 ``.BJ``。
 * 个股日线（``stock``）：按 ``validate_stock_ticker`` 剔除 B 股（``200xxx``/``900xxx`` 等）。
 * 时间转换：``ts``（Unix 毫秒）按 ``Asia/Shanghai`` 时区转无时区 ``datetime`` / ``trade_date``。
 * 复权因子：按 ``hfq_factor -> adj_factor -> adjfactor`` 优先级保留原值，缺失默认 ``1.0``，不因停牌覆写。
@@ -11,14 +12,26 @@
 * 公司行动（``corporate_actions``）：``cn_dividend`` 仅保留 ``实施分配``，原始每 10 股数值除以 10 转每股，
   并按 ``dividend`` / ``bonus``（送股 + 转增）拆分为独立强类型事件行；同日同标的若同时存在 ``.XBSE`` 与
   ``92xxxx.XSHE`` 镜像重复行则剔除 ``.XSHE`` 镜像以避免双倍加总。
+* 行业分类（``industry``）：融合申万（``sw``，``cn_sw_index``）与通达信（``tdx``，``cn_industry_tdx``），
+  按 ``validate_equity_ticker`` 剔除未规范/B 股及缺失一二级行业行。
+* 指数成分权重（``index_weights``）：按前缀规范指数代码（``000->.SH``、``399->.SZ``、``899->.BJ``、``93/92->.CSI``），
+  剔除非法成分代码与非 A 股标的。
+* 指数基础档案（``index_basic``）：标准化申万（``.SI``）指数目录，并直接丢弃同花顺自编 ``.TI`` 指数。
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 
-from core.asset_rules import validate_equity_ticker, validate_stock_ticker
+from core.asset_rules import (
+    PREFIX_EXCHANGE,
+    validate_equity_ticker,
+    validate_index_ticker,
+    validate_stock_ticker,
+)
 from data.normalizers import (
     SOURCE_COLUMN_MAP,
     _coerce_and_finalize_bars,
@@ -41,6 +54,9 @@ _SUPPORTED_DATASETS = frozenset(
         "corporate_actions",
         "etf",
         "index",
+        "index_basic",
+        "industry",
+        "index_weights",
         "convertible",
     }
 )
@@ -84,6 +100,44 @@ _DAILY_STATUS_COLUMNS: list[str] = [
     "quality_flag",
 ]
 
+_INDUSTRY_COLUMNS: list[str] = [
+    "ticker",
+    "industry_l1",
+    "industry_l2",
+    "industry_l3",
+    "classification",
+    "effective_date",
+]
+
+_INDEX_WEIGHTS_COLUMNS: list[str] = [
+    "index_code",
+    "ticker",
+    "trade_date",
+    "weight",
+    "in_date",
+    "out_date",
+]
+
+_INDEX_BASIC_COLUMNS: list[str] = [
+    "ticker",
+    "name",
+    "category",
+    "publisher",
+    "base_date",
+    "base_point",
+    "list_date",
+]
+
+_THS_TYPE_MAP: dict[str, str] = {
+    "I": "同花顺行业",
+    "N": "同花顺概念",
+    "TH": "同花顺主题",
+    "S": "同花顺风格",
+    "BB": "同花顺板块",
+    "R": "同花顺地域",
+    "ST": "同花顺其他",
+}
+
 
 def _normalize_qdc_ticker(value: str, *, fix_bse_xshe: bool = False) -> str:
     val = str(value).strip()
@@ -93,6 +147,76 @@ def _normalize_qdc_ticker(value: str, *, fix_bse_xshe: bool = False) -> str:
         if val.endswith(src_suffix):
             return val[: -len(src_suffix)] + dst_suffix
     return _qualify_prefix_ticker(val)
+
+
+def _safe_qdc_equity_ticker(value: Any, *, fix_bse_xshe: bool = True) -> str:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    val = str(value).strip()
+    if not val:
+        return ""
+    if fix_bse_xshe and val.endswith(".XSHE") and val[:2] in _BSE_PREFIXES:
+        return val[: -len(".XSHE")] + ".BJ"
+    for src_suffix, dst_suffix in _EXCHANGE_SUFFIX_MAP.items():
+        if val.endswith(src_suffix):
+            return val[: -len(src_suffix)] + dst_suffix
+    if "." in val:
+        return val
+    ex = PREFIX_EXCHANGE.get(val[:2])
+    return f"{val}.{ex}" if ex else val
+
+
+def _normalize_qdc_index_ticker(
+    value: Any, *, default_bare_suffix: str | None = None
+) -> str:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    val = str(value).strip()
+    if not val:
+        return ""
+    for src_suffix, dst_suffix in _EXCHANGE_SUFFIX_MAP.items():
+        if val.endswith(src_suffix):
+            return val[: -len(src_suffix)] + dst_suffix
+    if "." in val:
+        return val
+    if default_bare_suffix is not None:
+        return f"{val}.{default_bare_suffix}"
+    if val.startswith("000"):
+        return f"{val}.SH"
+    if val.startswith("399"):
+        return f"{val}.SZ"
+    if val.startswith("899"):
+        return f"{val}.BJ"
+    if val.startswith(("93", "92", "H")):
+        return f"{val}.CSI"
+    if val.startswith("98"):
+        return f"{val}.CNI"
+    if val.startswith(("801", "85")):
+        return f"{val}.SI"
+    if val.startswith("88"):
+        return f"{val}.TI"
+    return val
+
+
+def _clean_nullable_str(series: pd.Series) -> pd.Series:
+    def _clean_one(v: Any) -> str | None:
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+        s = str(v).strip()
+        if not s or s.lower() in {"none", "nan", "<na>", "nat"}:
+            return None
+        return s
+
+    return series.map(_clean_one)
+
+
+def _coalesce_columns(df: pd.DataFrame, candidates: tuple[str, ...]) -> pd.Series:
+    out = pd.Series(None, index=df.index, dtype="object")
+    for col in candidates:
+        if col in df.columns:
+            cleaned = df[col].where(df[col].notna(), None)
+            out = out.where(out.notna(), cleaned)
+    return out
 
 
 def _normalize_stock_minute(raw_df: pd.DataFrame) -> pd.DataFrame:
@@ -413,6 +537,313 @@ def _normalize_corporate_actions(raw_df: pd.DataFrame) -> pd.DataFrame:
     return _finalize_corporate_actions(pd.concat(parts, ignore_index=True))
 
 
+def _normalize_industry_part(
+    sub_df: pd.DataFrame, default_cls: str | None
+) -> pd.DataFrame:
+    if sub_df.empty:
+        return pd.DataFrame(columns=_INDUSTRY_COLUMNS)
+
+    df = sub_df.copy()
+    if default_cls == "sw" and "is_new" in df.columns:
+        df = df[df["is_new"].astype(str) == "Y"].copy()
+    if df.empty:
+        return pd.DataFrame(columns=_INDUSTRY_COLUMNS)
+
+    if default_cls == "tdx":
+        raw_sym = _coalesce_columns(
+            df, ("symbol", "ts_code", "ticker", "code6", "code")
+        )
+    else:
+        raw_sym = _coalesce_columns(df, ("ts_code", "symbol", "ticker", "code"))
+
+    tickers = raw_sym.map(lambda v: _safe_qdc_equity_ticker(v, fix_bse_xshe=True))
+    l1 = _clean_nullable_str(_coalesce_columns(df, ("l1_name", "industry_l1")))
+    l2 = _clean_nullable_str(_coalesce_columns(df, ("l2_name", "industry_l2")))
+    l3 = _clean_nullable_str(_coalesce_columns(df, ("l3_name", "industry_l3")))
+
+    if default_cls == "tdx":
+        eff_raw = _coalesce_columns(
+            df, ("snapshot_date", "effective_date", "in_date", "trade_date")
+        )
+    else:
+        eff_raw = _coalesce_columns(
+            df, ("in_date", "effective_date", "snapshot_date", "trade_date")
+        )
+    eff_dates = _safe_date_series(eff_raw)
+
+    if default_cls is not None:
+        cls_series = pd.Series(default_cls, index=df.index, dtype="object")
+    elif "classification" in df.columns:
+        cls_series = _clean_nullable_str(df["classification"]).str.lower()
+    else:
+        cls_series = pd.Series("sw", index=df.index, dtype="object")
+
+    valid_ticker = tickers.map(validate_equity_ticker).fillna(False)
+    valid = (
+        valid_ticker & l1.notna() & l2.notna() & cls_series.notna() & eff_dates.notna()
+    )
+    if not valid.any():
+        return pd.DataFrame(columns=_INDUSTRY_COLUMNS)
+
+    return pd.DataFrame(
+        {
+            "ticker": tickers.loc[valid].values,
+            "industry_l1": l1.loc[valid].values,
+            "industry_l2": l2.loc[valid].values,
+            "industry_l3": l3.loc[valid].values,
+            "classification": cls_series.loc[valid].values,
+            "effective_date": eff_dates.loc[valid].values,
+        }
+    )
+
+
+def _normalize_industry(raw_df: pd.DataFrame) -> pd.DataFrame:
+    if raw_df.empty:
+        return pd.DataFrame(columns=_INDUSTRY_COLUMNS)
+
+    parts: list[pd.DataFrame] = []
+    if "_classification_src" in raw_df.columns:
+        for src_kind in ("sw", "tdx"):
+            sub = raw_df[raw_df["_classification_src"] == src_kind]
+            if not sub.empty:
+                norm_part = _normalize_industry_part(sub, src_kind)
+                if not norm_part.empty:
+                    parts.append(norm_part)
+        other = raw_df[~raw_df["_classification_src"].isin(["sw", "tdx"])]
+        if not other.empty:
+            norm_part = _normalize_industry_part(other, None)
+            if not norm_part.empty:
+                parts.append(norm_part)
+    elif "classification" in raw_df.columns:
+        norm_part = _normalize_industry_part(raw_df, None)
+        if not norm_part.empty:
+            parts.append(norm_part)
+    elif "snapshot_date" in raw_df.columns or "tdx_code" in raw_df.columns:
+        norm_part = _normalize_industry_part(raw_df, "tdx")
+        if not norm_part.empty:
+            parts.append(norm_part)
+    else:
+        norm_part = _normalize_industry_part(raw_df, "sw")
+        if not norm_part.empty:
+            parts.append(norm_part)
+
+    if not parts:
+        return pd.DataFrame(columns=_INDUSTRY_COLUMNS)
+
+    out = pd.concat(parts, ignore_index=True)
+    return (
+        out.reindex(columns=_INDUSTRY_COLUMNS)
+        .drop_duplicates(subset=["ticker", "classification"], keep="last")
+        .sort_values(["ticker", "classification"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+
+def _normalize_index_weights(raw_df: pd.DataFrame) -> pd.DataFrame:
+    if raw_df.empty:
+        out = pd.DataFrame(columns=_INDEX_WEIGHTS_COLUMNS)
+        out["weight"] = pd.Series(dtype="float64")
+        return out
+
+    df = raw_df.copy()
+    raw_idx = _coalesce_columns(df, ("index_code", "index_ticker"))
+    index_codes = raw_idx.map(_normalize_qdc_index_ticker)
+
+    raw_comp = _coalesce_columns(
+        df, ("component_code", "con_code", "ts_code", "symbol", "ticker", "code")
+    )
+    tickers = raw_comp.map(lambda v: _safe_qdc_equity_ticker(v, fix_bse_xshe=True))
+
+    td_raw = _coalesce_columns(df, ("trade_date", "date", "d"))
+    trade_dates = _safe_date_series(td_raw)
+
+    valid = (
+        index_codes.map(validate_index_ticker).fillna(False)
+        & ~index_codes.astype(str).str.endswith(".TI")
+        & tickers.map(validate_stock_ticker).fillna(False)
+        & trade_dates.notna()
+    )
+    if not valid.any():
+        out = pd.DataFrame(columns=_INDEX_WEIGHTS_COLUMNS)
+        out["weight"] = pd.Series(dtype="float64")
+        return out
+
+    weight_ser = (
+        pd.to_numeric(df.loc[valid, "weight"], errors="coerce").astype("float64")
+        if "weight" in df.columns
+        else pd.Series(np.nan, index=df.index[valid], dtype="float64")
+    )
+    weight_ser = weight_ser.where(weight_ser >= 0, np.nan)
+
+    in_dates = (
+        _safe_date_series(df.loc[valid, "in_date"])
+        if "in_date" in df.columns
+        else pd.Series(None, index=df.index[valid], dtype="object")
+    )
+    out_dates = (
+        _safe_date_series(df.loc[valid, "out_date"])
+        if "out_date" in df.columns
+        else pd.Series(None, index=df.index[valid], dtype="object")
+    )
+
+    out = pd.DataFrame(
+        {
+            "index_code": index_codes.loc[valid].values,
+            "ticker": tickers.loc[valid].values,
+            "trade_date": trade_dates.loc[valid].values,
+            "weight": weight_ser.values,
+            "in_date": in_dates.values,
+            "out_date": out_dates.values,
+        }
+    )
+    return (
+        out.reindex(columns=_INDEX_WEIGHTS_COLUMNS)
+        .drop_duplicates(subset=["index_code", "ticker", "trade_date"], keep="last")
+        .sort_values(["trade_date", "index_code", "ticker"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+
+def _normalize_index_basic_part(
+    sub_df: pd.DataFrame, src_kind: str | None
+) -> pd.DataFrame:
+    if sub_df.empty:
+        out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+        out["base_point"] = pd.Series(dtype="float64")
+        return out
+
+    df = sub_df.copy()
+    is_sw = src_kind == "sw" or (
+        src_kind is None and "index_code" in df.columns and "index_name" in df.columns
+    )
+    if is_sw:
+        raw_code = _coalesce_columns(df, ("index_code", "ts_code", "ticker"))
+        tickers = raw_code.map(
+            lambda v: _normalize_qdc_index_ticker(v, default_bare_suffix="SI")
+        )
+        names = _clean_nullable_str(_coalesce_columns(df, ("index_name", "name")))
+        cats = _clean_nullable_str(_coalesce_columns(df, ("index_type", "category")))
+        cats = cats.fillna("申万指数")
+        pubs = _clean_nullable_str(_coalesce_columns(df, ("publisher",))).fillna(
+            "申万宏源研究所"
+        )
+        base_dates = (
+            _safe_date_series(df["base_date"])
+            if "base_date" in df.columns
+            else pd.Series(None, index=df.index, dtype="object")
+        )
+        base_points = (
+            pd.to_numeric(df["base_point"], errors="coerce").astype("float64")
+            if "base_point" in df.columns
+            else pd.Series(np.nan, index=df.index, dtype="float64")
+        )
+        base_points = base_points.where(base_points > 0, np.nan)
+        list_dates = (
+            _safe_date_series(df["list_date"])
+            if "list_date" in df.columns
+            else pd.Series(None, index=df.index, dtype="object")
+        )
+    else:
+        if "exchange" in df.columns:
+            ex = df["exchange"].astype(str).str.upper()
+            df = df[df["exchange"].isna() | (ex == "A")].copy()
+        if df.empty:
+            out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+            out["base_point"] = pd.Series(dtype="float64")
+            return out
+        raw_code = _coalesce_columns(df, ("ts_code", "ticker", "index_code"))
+        tickers = raw_code.map(
+            lambda v: _normalize_qdc_index_ticker(v, default_bare_suffix="TI")
+        )
+        names = _clean_nullable_str(_coalesce_columns(df, ("name", "index_name")))
+        raw_type = _clean_nullable_str(_coalesce_columns(df, ("type",)))
+        mapped_cat = raw_type.map(lambda v: _THS_TYPE_MAP.get(v, v) if v else None)
+        cats = mapped_cat.where(
+            mapped_cat.notna(),
+            _clean_nullable_str(_coalesce_columns(df, ("category",))),
+        ).fillna("同花顺指数")
+        pubs = _clean_nullable_str(_coalesce_columns(df, ("publisher",))).fillna(
+            "同花顺"
+        )
+        base_dates = (
+            _safe_date_series(df["base_date"])
+            if "base_date" in df.columns
+            else pd.Series(None, index=df.index, dtype="object")
+        )
+        base_points = (
+            pd.to_numeric(df["base_point"], errors="coerce").astype("float64")
+            if "base_point" in df.columns
+            else pd.Series(np.nan, index=df.index, dtype="float64")
+        )
+        base_points = base_points.where(base_points > 0, np.nan)
+        list_dates = (
+            _safe_date_series(df["list_date"])
+            if "list_date" in df.columns
+            else pd.Series(None, index=df.index, dtype="object")
+        )
+
+    valid = (
+        tickers.map(validate_index_ticker).fillna(False)
+        & ~tickers.astype(str).str.endswith(".TI")
+        & names.notna()
+        & cats.notna()
+    )
+    if not valid.any():
+        out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+        out["base_point"] = pd.Series(dtype="float64")
+        return out
+
+    return pd.DataFrame(
+        {
+            "ticker": tickers.loc[valid].values,
+            "name": names.loc[valid].values,
+            "category": cats.loc[valid].values,
+            "publisher": pubs.loc[valid].values,
+            "base_date": base_dates.loc[valid].values,
+            "base_point": base_points.loc[valid].values,
+            "list_date": list_dates.loc[valid].values,
+        }
+    )
+
+
+def _normalize_index_basic(raw_df: pd.DataFrame) -> pd.DataFrame:
+    if raw_df.empty:
+        out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+        out["base_point"] = pd.Series(dtype="float64")
+        return out
+
+    parts: list[pd.DataFrame] = []
+    if "_src_kind" in raw_df.columns:
+        for src_kind in ("sw", "ths"):
+            sub = raw_df[raw_df["_src_kind"] == src_kind]
+            if not sub.empty:
+                part = _normalize_index_basic_part(sub, src_kind)
+                if not part.empty:
+                    parts.append(part)
+        other = raw_df[~raw_df["_src_kind"].isin(["sw", "ths"])]
+        if not other.empty:
+            part = _normalize_index_basic_part(other, None)
+            if not part.empty:
+                parts.append(part)
+    else:
+        part = _normalize_index_basic_part(raw_df, None)
+        if not part.empty:
+            parts.append(part)
+
+    if not parts:
+        out = pd.DataFrame(columns=_INDEX_BASIC_COLUMNS)
+        out["base_point"] = pd.Series(dtype="float64")
+        return out
+
+    out = pd.concat(parts, ignore_index=True)
+    return (
+        out.reindex(columns=_INDEX_BASIC_COLUMNS)
+        .drop_duplicates(subset=["ticker"], keep="first")
+        .sort_values("ticker", kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+
 def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
     """将 QDC 原始数据转换为平台规范表格式。"""
     if dataset not in _SUPPORTED_DATASETS:
@@ -426,6 +857,12 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
         return _normalize_daily_status(raw_df)
     if dataset == "corporate_actions":
         return _normalize_corporate_actions(raw_df)
+    if dataset == "industry":
+        return _normalize_industry(raw_df)
+    if dataset == "index_weights":
+        return _normalize_index_weights(raw_df)
+    if dataset == "index_basic":
+        return _normalize_index_basic(raw_df)
 
     df = raw_df.copy()
 
@@ -475,6 +912,8 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
         if dataset == "stock":
             valid_map = {v: validate_stock_ticker(v) for v in set(sym_map.values())}
             df = df[df["ticker"].map(valid_map).fillna(False)].copy()
+        elif dataset == "index":
+            df = df[~df["ticker"].astype(str).str.endswith(".TI")].copy()
 
     if "trade_date" in df.columns and len(df) > 0:
         non_null = df["trade_date"].dropna()

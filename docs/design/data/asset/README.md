@@ -15,10 +15,13 @@
 | `cn_stock_fundamental` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
 | `cn_stock_daily_status` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
 | `cn_stock_corporate_actions` | 可用 | 2026-11-20（`ex_date` 1991-02-26 起，69,843 条） |
+| `cn_stock_index_basic` | 可用 | 2026-11-27（Tushare 六市场共 11,918 条；QDC/SF 交叉校验 `silent`） |
 | `cn_stock_index_bars_daily` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
+| `cn_stock_industry` | 可用 | 2026-11-27（QDC 申万 5,915 + TDX 5,541 共 11,456 条；Tushare 申万一致率 100%） |
+| `cn_stock_index_weights` | 可用 | 2026-10-30（2005-01-31 起 22 个年度文件，262 截面，9 大指数共 702,447 条） |
 | `cn_etf_bars_daily` | 可用 | 2026-11-20（2012-01-04 起，3,613 交易日无缺口） |
 
-> 备注：以上 9 张已落盘 `$QUANT_DATA_ROOT/asset/` 表均已通过 Pandera Schema 校验且在 `catalog.duckdb` 注册可读；其余 42 张规范表尚未入库 `asset/`。针对 `cn_stock_fundamental`、`cn_stock_index_bars_daily`、`cn_stock_daily_status`、`cn_stock_corporate_actions`、`cn_etf_bars_daily` 5 张表已完成全量核查、数据修复与跨源口径收口（详见 [config/source_priority.yaml](../../../../config/source_priority.yaml) 的分层容差与口径豁免规则）：`cn_stock_daily_status`（Tushare `3,610/3,613 silent`）、`cn_stock_corporate_actions`（已修复退市股重复记录，QDC `silent` / 备源 `WARNING <0.5%`）与 `cn_etf_bars_daily`（已全量补齐 Tushare `adjfactor`，Tushare `3,609/3,613 silent`）均已对齐可用；`cn_stock_fundamental` 与 `cn_stock_index_bars_daily` 的已知源间口径差异已配置显式豁免与分级容差，使用前如需关注历史异常个例可查阅 `$QUANT_DATA_ROOT/cross_check/` 日志。
+> 备注：以上 12 张已落盘 `$QUANT_DATA_ROOT/asset/` 表均已通过 Pandera `strict=True, coerce=False` Schema 校验且在 `catalog.duckdb` 注册可读；其余 39 张规范表尚未入库 `asset/`。新增 `02-stock-index-and-board` 域三张表均已完成全量落盘与跨源对拍：`cn_stock_industry`（申万 `5,914` 重合股票一/二级行业 0 差异）、`cn_stock_index_basic`（Tushare 全量 11,918 条与 QDC `.SI`/SF 均 `silent`）、`cn_stock_index_weights`（2026-10-30 截面与 Tushare `index_weight` 5,380 条全量精确匹配，`mismatch_rate=0.0`）。此前 `cn_stock_fundamental`、`cn_stock_index_bars_daily`、`cn_stock_daily_status`、`cn_stock_corporate_actions`、`cn_etf_bars_daily` 5 张表的核查、修复与豁免配置详见 [config/source_priority.yaml](../../../../config/source_priority.yaml) 与 `$QUANT_DATA_ROOT/cross_check/` 日志。
 
 ## 文档导航
 

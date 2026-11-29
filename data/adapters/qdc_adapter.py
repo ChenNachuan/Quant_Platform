@@ -59,6 +59,9 @@ _DATASET_TO_SKU: dict[str, tuple[str, str | None]] = {
     "corporate_actions": ("cn_dividend", None),
     "etf": ("cn_etf_1d", None),
     "index": ("cn_index_1d", None),
+    "index_basic": ("cn_sw_index", "index_info/full"),
+    "industry": ("cn_sw_index", "index_member_history/full"),
+    "index_weights": ("cn_index_cons", None),
     "convertible": ("cn_cb_1d", None),
     "futures": ("cn_futures_1d", "bars"),
     "option": ("cn_opt_etf_1d", None),
@@ -445,6 +448,31 @@ class QdcAdapter(SourceAdapter):
             return year_files
         return sorted(dataset_dir.glob("*.parquet"))
 
+    @staticmethod
+    def _read_parquet_dir(dataset_dir: Path) -> pd.DataFrame:
+        all_file = dataset_dir / "all.parquet"
+        files = (
+            [all_file] if all_file.is_file() else sorted(dataset_dir.glob("*.parquet"))
+        )
+        if not files:
+            return pd.DataFrame()
+        return pd.concat([pd.read_parquet(p) for p in files], ignore_index=True)
+
+    def _filter_symbols(self, df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty or not self._symbols:
+            return df
+        for sym_col in (
+            "symbol",
+            "ts_code",
+            "code",
+            "component_code",
+            "index_code",
+            "ticker",
+        ):
+            if sym_col in df.columns:
+                return df[df[sym_col].isin(self._symbols)].copy()
+        return df
+
     def _read_cli_date_slice(self, dataset_dir: Path, trade_date: date) -> pd.DataFrame:
         files = self._select_cli_files(dataset_dir, trade_date)
         if not files:
@@ -492,17 +520,64 @@ class QdcAdapter(SourceAdapter):
                     df = pd.read_parquet(path)
 
             if len(df) > 0:
-                if self._symbols:
-                    for sym_col in ("symbol", "ts_code", "code"):
-                        if sym_col in df.columns:
-                            df = df[df[sym_col].isin(self._symbols)]
-                            break
+                df = self._filter_symbols(df)
                 if len(df) > 0:
                     frames.append(df)
 
         if frames:
             return pd.concat(frames, ignore_index=True)
         return pd.DataFrame()
+
+    def _fetch_cli_industry(self, data_root: Path, trade_date: date) -> pd.DataFrame:
+        self._maybe_sync_cli(
+            data_root, "cn_sw_index", "index_member_history/full", trade_date
+        )
+        sw_dir = data_root / "cn_sw_index" / "index_member_history" / "full"
+        tdx_dir = data_root / "cn_industry_tdx" / "full"
+        if not sw_dir.is_dir() and not tdx_dir.is_dir():
+            raise FileNotFoundError(f"QDC local dataset directory not found: {sw_dir}")
+
+        parts: list[pd.DataFrame] = []
+        if sw_dir.is_dir():
+            sw_df = self._read_parquet_dir(sw_dir)
+            if not sw_df.empty:
+                if "is_new" in sw_df.columns:
+                    sw_df = sw_df[sw_df["is_new"].astype(str) == "Y"].copy()
+                if "in_date" in sw_df.columns:
+                    in_dt = pd.to_datetime(sw_df["in_date"], errors="coerce").dt.date
+                    sw_df = sw_df[in_dt.isna() | (in_dt <= trade_date)].copy()
+                sw_df = self._filter_symbols(sw_df)
+                if not sw_df.empty:
+                    sw_df["_classification_src"] = "sw"
+                    parts.append(sw_df)
+
+        if tdx_dir.is_dir():
+            tdx_df = self._read_parquet_dir(tdx_dir)
+            if not tdx_df.empty:
+                tdx_df = self._filter_symbols(tdx_df)
+                if not tdx_df.empty:
+                    tdx_df["_classification_src"] = "tdx"
+                    parts.append(tdx_df)
+
+        if not parts:
+            return pd.DataFrame()
+        return pd.concat(parts, ignore_index=True).reset_index(drop=True)
+
+    def _fetch_cli_index_basic(self, data_root: Path, trade_date: date) -> pd.DataFrame:
+        self._maybe_sync_cli(data_root, "cn_sw_index", "index_info/full", trade_date)
+        sw_dir = data_root / "cn_sw_index" / "index_info" / "full"
+        if not sw_dir.is_dir():
+            raise FileNotFoundError(f"QDC local dataset directory not found: {sw_dir}")
+
+        sw_df = self._read_parquet_dir(sw_dir)
+        if sw_df.empty:
+            return pd.DataFrame()
+        sw_df = self._filter_symbols(sw_df)
+        if sw_df.empty:
+            return pd.DataFrame()
+        sw_df = sw_df.copy()
+        sw_df["_src_kind"] = "sw"
+        return sw_df.reset_index(drop=True)
 
     def _fetch_cli_corporate_actions(
         self, data_root: Path, trade_date: date
@@ -513,13 +588,7 @@ class QdcAdapter(SourceAdapter):
             raise FileNotFoundError(
                 f"QDC local dataset directory not found: {dataset_dir}"
             )
-        all_file = dataset_dir / "all.parquet"
-        files = (
-            [all_file] if all_file.is_file() else sorted(dataset_dir.glob("*.parquet"))
-        )
-        if not files:
-            return pd.DataFrame()
-        df = pd.concat([pd.read_parquet(p) for p in files], ignore_index=True)
+        df = self._read_parquet_dir(dataset_dir)
         if df.empty:
             return df
         if "progress" in df.columns:
@@ -527,11 +596,7 @@ class QdcAdapter(SourceAdapter):
         if "ex_date" in df.columns:
             ex_parsed = pd.to_datetime(df["ex_date"], errors="coerce").dt.date
             df = df[ex_parsed.notna() & (ex_parsed <= trade_date)].copy()
-        if self._symbols:
-            for sym_col in ("symbol", "ts_code", "code"):
-                if sym_col in df.columns:
-                    df = df[df[sym_col].isin(self._symbols)].copy()
-                    break
+        df = self._filter_symbols(df)
         return df.reset_index(drop=True)
 
     def _fetch_cli_daily_status(
@@ -654,6 +719,10 @@ class QdcAdapter(SourceAdapter):
             return self._fetch_cli_corporate_actions(data_root, trade_date)
         if dataset == "daily_status":
             return self._fetch_cli_daily_status(data_root, trade_date)
+        if dataset == "industry":
+            return self._fetch_cli_industry(data_root, trade_date)
+        if dataset == "index_basic":
+            return self._fetch_cli_index_basic(data_root, trade_date)
 
         sku, table = _DATASET_TO_SKU[dataset]
         subtable = table or "full"

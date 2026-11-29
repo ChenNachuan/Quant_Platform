@@ -10,7 +10,7 @@ source_capabilities:
     fundamentals: "snapshot_only"  # 估值仅最新快照，回测直接使用会引入前视偏差
     rate_limits: "API Key 限流（Adapter 配置 5 req/s）"
     adapter_status:
-      implemented_datasets: [stock, etf, index, futures, option, calendar]
+      implemented_datasets: [stock, stock_basic, index_basic, corporate_actions, etf, index, futures, option, calendar]
       todo_datasets: [market_dumps_minute, fundamental_snapshot]
     unique_data:
       - ".TI 同花顺独家行业/概念/风格指数（851 个）"
@@ -31,8 +31,8 @@ source_capabilities:
     fundamentals: "daily_history"  # cn_valuation_1d 提供完整无前视偏差日频历史估值
     rate_limits: "qdc-cli 本地 Parquet 无限频；HTTP /v1/query 有每日行配额"
     adapter_status:
-      implemented_datasets: [stock, etf, index, convertible, futures, option]
-      todo_datasets: [cn_valuation_1d, stocks_1m, cn_etf_1m]
+      implemented_datasets: [stock, stock_minute, fundamental, daily_status, corporate_actions, etf, index, index_basic, industry, index_weights, convertible, futures, option]
+      todo_datasets: [stocks_1m, cn_etf_1m]
     unique_data:
       - "十档逐笔 L2（cn_tick_l2）"
       - "PIT 一致预期（cn_estimates）"
@@ -71,9 +71,9 @@ source_capabilities:
     minute_bars: true              # stk_mins（受 500 次/分 × 8000 行严格限频）
     tick_l2: false
     fundamentals: "full_but_limited"
-    rate_limits: "2000 积分阶梯：daily_basic/daily/trade_cal/index_daily/fut_basic/dividend 可用；adj_factor 限 1 次/小时"
+    rate_limits: "2000 积分阶梯：daily_basic/daily/trade_cal/index_daily/index_basic/index_member_all/index_weight/fut_basic/dividend 可用；adj_factor 限 1 次/小时"
     adapter_status:
-      implemented_datasets: [stock, etf, index, calendar, stock_basic, fundamental, daily_status, corporate_actions]
+      implemented_datasets: [stock, etf, index, index_basic, industry, index_weights, calendar, stock_basic, fundamental, daily_status, corporate_actions]
       todo_datasets:
         - "fut_basic -> cn_futures_contract_specs（补充期货合约乘数等静态规格）"
     unique_data:

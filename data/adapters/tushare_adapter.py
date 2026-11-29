@@ -1,4 +1,4 @@
-"""Tushare 数据源适配器（A 股基础信息、日线/指数行情、ETF 日线、交易日历、估值基本面、日频风控状态与公司行动）。
+"""Tushare 数据源适配器（A 股基础信息、日线/指数行情、ETF 日线、交易日历、估值基本面、日频风控状态、公司行动、指数档案/行业分类/成分权重）。
 
 协议要点：
 * 为 Pro API 请求内置瞬态网络/50x 指数退避重试（``1s / 2s / 4s``；分钟级限频自动长退避重试）。
@@ -7,6 +7,9 @@
 * ``index_daily`` 分页拉取支撑 ``cn_stock_index_bars_daily`` 三源多数投票校验。
 * ``daily_basic``（2000 积分无限频）支撑 ``cn_stock_fundamental`` 全历史校验。
 * ``fund_daily`` + ``fund_adj`` 支撑场内 ETF 日线行情与历史 K02 修复补缺。
+* ``index_basic`` 按 ``SSE/SZSE/CSI/BSE/SW/CNI`` 六市场分页拉取支撑 ``cn_stock_index_basic``。
+* ``industry`` 通过 ``index_member_all(is_new='Y')`` 分页拉取申万最新行业归属支撑 ``cn_stock_industry`` 校验/补充。
+* ``index_weights`` 按核心指数代码拉取 ``index_weight`` 支撑 ``cn_stock_index_weights`` 交叉校验。
 * ``fetch_stock_daily_range`` 支持按区间分页拉取 ``pro.daily`` 历史个股日线（配合 QDC 复权因子回补早期历史）。
 * ``fetch_corporate_actions_by_tickers`` 支持按退市股等指定标的列表批量拉取 ``pro.dividend`` 全历史公司行动。
 * 严格禁用限频极严的 ``adj_factor``（批量历史）与 ``stk_mins``。
@@ -49,7 +52,22 @@ _TRANSIENT_TOKENS = (
 _CALENDAR_EPOCH = date(1990, 12, 19)
 _CALENDAR_CHUNK_YEARS = 20
 _INDEX_PAGE_LIMIT = 10_000
+_INDEX_BASIC_PAGE_LIMIT = 8_000
+_INDUSTRY_PAGE_LIMIT = 10_000
 _STOCK_DAILY_PAGE_LIMIT = 6_000
+
+_INDEX_BASIC_MARKETS: tuple[str, ...] = ("SSE", "SZSE", "CSI", "BSE", "SW", "CNI")
+_CORE_WEIGHT_INDEXES: tuple[str, ...] = (
+    "000010.SH",
+    "000016.SH",
+    "000300.SH",
+    "000510.SH",
+    "000688.SH",
+    "000852.SH",
+    "000905.SH",
+    "000906.SH",
+    "932000.CSI",
+)
 
 
 def _read_tushare_secrets(secrets_path: str | Path) -> dict[str, str]:
@@ -64,7 +82,7 @@ def _read_tushare_secrets(secrets_path: str | Path) -> dict[str, str]:
 
 
 class TushareAdapter(SourceAdapter):
-    """通过 Tushare Pro API 拉取 A 股基础档案、行情、指数、日历、ETF 日线与估值数据。"""
+    """通过 Tushare Pro API 拉取 A 股基础档案、行情、指数、日历、ETF 日线、行业与权重数据。"""
 
     requests_per_second = 5.0
 
@@ -72,6 +90,9 @@ class TushareAdapter(SourceAdapter):
         "stock",
         "etf",
         "index",
+        "index_basic",
+        "industry",
+        "index_weights",
         "calendar",
         "stock_basic",
         "fundamental",
@@ -146,6 +167,12 @@ class TushareAdapter(SourceAdapter):
             df = self._enrich_etf_daily(pro, df, date_str)
         elif dataset == "index":
             df = self._fetch_index_daily(pro, date_str)
+        elif dataset == "index_basic":
+            df = self._fetch_index_basic(pro)
+        elif dataset == "industry":
+            df = self._fetch_industry(pro)
+        elif dataset == "index_weights":
+            df = self._fetch_index_weights(pro, date_str)
         elif dataset == "calendar":
             df = self._fetch_calendar(pro, trade_date)
         elif dataset == "stock_basic":
@@ -314,6 +341,86 @@ class TushareAdapter(SourceAdapter):
             return pd.DataFrame()
         merged = pd.concat(frames, ignore_index=True)
         dedup_cols = [c for c in ("ts_code", "trade_date") if c in merged.columns]
+        if dedup_cols:
+            merged = merged.drop_duplicates(subset=dedup_cols, keep="first")
+        return merged.reset_index(drop=True)
+
+    def _fetch_index_basic(self, pro) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for market in _INDEX_BASIC_MARKETS:
+            offset = 0
+            while True:
+                part = self._call_with_retry(
+                    pro.index_basic,
+                    market=market,
+                    limit=_INDEX_BASIC_PAGE_LIMIT,
+                    offset=offset,
+                )
+                if not isinstance(part, pd.DataFrame) or part.empty:
+                    break
+                frames.append(part)
+                if len(part) < _INDEX_BASIC_PAGE_LIMIT:
+                    break
+                offset += _INDEX_BASIC_PAGE_LIMIT
+        if not frames:
+            return pd.DataFrame()
+        merged = pd.concat(frames, ignore_index=True)
+        if "ts_code" in merged.columns:
+            merged = merged.drop_duplicates(subset=["ts_code"], keep="first")
+        return merged.reset_index(drop=True)
+
+    def _fetch_industry(self, pro) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        offset = 0
+        while True:
+            part = self._call_with_retry(
+                pro.index_member_all,
+                is_new="Y",
+                limit=_INDUSTRY_PAGE_LIMIT,
+                offset=offset,
+            )
+            if not isinstance(part, pd.DataFrame) or part.empty:
+                break
+            frames.append(part)
+            if len(part) < _INDUSTRY_PAGE_LIMIT:
+                break
+            offset += _INDUSTRY_PAGE_LIMIT
+        if not frames:
+            return pd.DataFrame()
+        merged = pd.concat(frames, ignore_index=True)
+        if "ts_code" in merged.columns:
+            merged = merged.drop_duplicates(subset=["ts_code"], keep="first")
+        return merged.reset_index(drop=True)
+
+    def _fetch_index_weights(self, pro, date_str: str) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for idx_code in _CORE_WEIGHT_INDEXES:
+            part = self._call_with_retry(
+                pro.index_weight,
+                index_code=idx_code,
+                start_date=date_str,
+                end_date=date_str,
+            )
+            if (
+                (not isinstance(part, pd.DataFrame) or part.empty)
+                and idx_code.startswith("000")
+                and idx_code.endswith(".SH")
+            ):
+                alt_code = f"{idx_code[:-3]}.CSI"
+                part = self._call_with_retry(
+                    pro.index_weight,
+                    index_code=alt_code,
+                    start_date=date_str,
+                    end_date=date_str,
+                )
+            if isinstance(part, pd.DataFrame) and not part.empty:
+                frames.append(part)
+        if not frames:
+            return pd.DataFrame()
+        merged = pd.concat(frames, ignore_index=True)
+        dedup_cols = [
+            c for c in ("index_code", "con_code", "trade_date") if c in merged.columns
+        ]
         if dedup_cols:
             merged = merged.drop_duplicates(subset=dedup_cols, keep="first")
         return merged.reset_index(drop=True)

@@ -34,7 +34,7 @@ from data.storage_ops import (
     DiskFullError,
     FileLock,
     check_capacity,
-    is_monthly_partition,
+    is_multi_date_partition,
     normalize_missing_floats,
     partition_path,
     upsert_parquet_atomic,
@@ -1007,18 +1007,29 @@ def cross_source_check(
             f"no NUMERIC_FIELDS entry for {table!r} — define it in "
             "data/ingestion.py before cross-checking it"
         )
-    if {"ticker", "ex_date", "event_type"} <= set(df_a.columns) and {
+    cols_a, cols_b = set(df_a.columns), set(df_b.columns)
+    if {"ticker", "ex_date", "event_type"} <= cols_a and {
         "ticker",
         "ex_date",
         "event_type",
-    } <= set(df_b.columns):
+    } <= cols_b:
         join_keys = ["ticker", "ex_date", "event_type"]
-    elif {"ticker", "ex_date"} <= set(df_a.columns) and {
-        "ticker",
-        "ex_date",
-    } <= set(df_b.columns):
+    elif {"ticker", "ex_date"} <= cols_a and {"ticker", "ex_date"} <= cols_b:
         join_keys = ["ticker", "ex_date"]
-    elif "trade_date" in df_a.columns and "trade_date" in df_b.columns:
+    elif {"index_code", "ticker", "trade_date"} <= cols_a and {
+        "index_code",
+        "ticker",
+        "trade_date",
+    } <= cols_b:
+        join_keys = ["index_code", "ticker", "trade_date"]
+    elif {"index_code", "ticker"} <= cols_a and {"index_code", "ticker"} <= cols_b:
+        join_keys = ["index_code", "ticker"]
+    elif {"ticker", "classification"} <= cols_a and {
+        "ticker",
+        "classification",
+    } <= cols_b:
+        join_keys = ["ticker", "classification"]
+    elif "trade_date" in cols_a and "trade_date" in cols_b:
         join_keys = ["ticker", "trade_date"]
     else:
         join_keys = ["ticker"]
@@ -1470,7 +1481,7 @@ def write_asset(
         if target_path is not None
         else _landing_path(table, trade_date, data_root)
     )
-    merge_monthly = target_path is None and is_monthly_partition(table)
+    merge_multi_date = target_path is None and is_multi_date_partition(table)
 
     if check_capacity(path.parent if path.parent.exists() else path) == "CRITICAL":
         raise DiskFullError(
@@ -1480,7 +1491,7 @@ def write_asset(
     tmp = path.with_name(path.name + ".tmp")
     with FileLock(path):
         frame_to_write = df
-        if merge_monthly and path.exists() and "trade_date" in df.columns:
+        if merge_multi_date and path.exists() and "trade_date" in df.columns:
             existing = pd.read_parquet(path)
             if len(existing) and "trade_date" in existing.columns:
                 replace_dates = {date.fromisoformat(_as_date_str(trade_date)[:10])}
@@ -1499,7 +1510,9 @@ def write_asset(
                         else kept.reset_index(drop=True)
                     )
                     sort_cols = [
-                        c for c in ("trade_date", "ticker") if c in combined.columns
+                        c
+                        for c in ("trade_date", "index_code", "ticker")
+                        if c in combined.columns
                     ]
                     frame_to_write = (
                         combined.sort_values(sort_cols, kind="mergesort").reset_index(
@@ -1597,6 +1610,9 @@ TABLE_TO_ADAPTER_DATASET: dict[str, str] = _AliasedDict(
         "cn_stock_corporate_actions": "corporate_actions",
         "cn_etf_bars_daily": "etf",
         "cn_stock_index_bars_daily": "index",
+        "cn_stock_index_basic": "index_basic",
+        "cn_stock_industry": "industry",
+        "cn_stock_index_weights": "index_weights",
         "cn_futures_bars_daily": "futures",
         "option_basic": "option",
     }
@@ -1720,7 +1736,7 @@ def _already_ingested(
     target = _resolve_asset_target_path(canonical, trade_date, data_root)
     if "{date}" in template:
         return target if target.exists() else None
-    if "{month}" in template:
+    if "{month}" in template or "{year}" in template:
         if not target.exists():
             return None
         try:
@@ -1991,7 +2007,7 @@ def _apply_field_overrides(
             )
             join_keys = [
                 c
-                for c in ("ticker", "ex_date", "event_type", "trade_date")
+                for c in ("index_code", "ticker", "ex_date", "event_type", "trade_date")
                 if c in out.columns and c in ov_norm.columns
             ]
             valid_fields = [
@@ -2625,7 +2641,7 @@ def ingest_table(
                             )
                             normalized_proj = normalized_proj.loc[~null_mask].copy()
                 validated = schema.validate(normalized_proj)
-                if is_monthly_partition(canonical):
+                if is_multi_date_partition(canonical):
                     upsert_parquet_atomic(
                         validated,
                         target,

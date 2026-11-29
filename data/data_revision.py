@@ -173,7 +173,7 @@ def _load_local(
     """读取资产层指定交易日的既有本地批次。"""
     import pandas as pd
 
-    from data.storage_ops import is_monthly_partition, partition_path
+    from data.storage_ops import is_multi_date_partition, partition_path
 
     try:
         path = partition_path(table, trade_date, data_root)
@@ -189,7 +189,7 @@ def _load_local(
         else:
             return None
     df = pd.read_parquet(path)
-    if is_monthly_partition(table) and "trade_date" in df.columns:
+    if is_multi_date_partition(table) and "trade_date" in df.columns:
         td = pd.to_datetime(df["trade_date"], errors="coerce").dt.date
         df = df[td == trade_date].reset_index(drop=True)
         if df.empty:

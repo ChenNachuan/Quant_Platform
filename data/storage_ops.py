@@ -50,6 +50,8 @@ __all__ = [
     "upsert_parquet_atomic",
     "partition_path",
     "is_monthly_partition",
+    "is_yearly_partition",
+    "is_multi_date_partition",
     "normalize_missing_floats",
     "parse_date_from_filename",
     "cleanup_stale_tmp",
@@ -200,12 +202,24 @@ def is_monthly_partition(table: str) -> bool:
     return "{month}" in template
 
 
+def is_yearly_partition(table: str) -> bool:
+    """若表按 ``{year}`` (YYYY) 分区落地则返回 ``True``。"""
+    template = PARTITION_PATHS.get(table, "")
+    return "{year}" in template
+
+
+def is_multi_date_partition(table: str) -> bool:
+    """若表按 ``{month}`` 或 ``{year}`` 多日分区落地则返回 ``True``。"""
+    template = PARTITION_PATHS.get(table, "")
+    return "{month}" in template or "{year}" in template
+
+
 def partition_path(
     table: str,
     data_date: date | datetime | str,
     data_root: str | os.PathLike[str] = str(DATA_ROOT),
 ) -> Path:
-    """解析 *table* 在 *data_date* 下的分区路径（仅支持 ``{date}`` 或 ``{month}`` 模板）。"""
+    """解析 *table* 在 *data_date* 下的分区路径（支持 ``{date}``、``{month}`` 或 ``{year}`` 模板）。"""
     template = PARTITION_PATHS.get(table)
     if template is None:
         raise NotImplementedError(
@@ -216,8 +230,10 @@ def partition_path(
         return Path(data_root) / template.format(date=day.strftime("%Y-%m-%d"))
     if "{month}" in template:
         return Path(data_root) / template.format(month=day.strftime("%Y-%m"))
+    if "{year}" in template:
+        return Path(data_root) / template.format(year=day.strftime("%Y"))
     raise NotImplementedError(
-        f"landing layout for table {table!r} is neither a date nor month partition; "
+        f"landing layout for table {table!r} is neither a date, month, nor year partition; "
         f"pass target_path explicitly (layouts: {PARTITION_PATHS})"
     )
 
@@ -374,7 +390,9 @@ def upsert_parquet_atomic(
                     else kept.reset_index(drop=True)
                 )
                 sort_cols = [
-                    c for c in ("trade_date", "ticker") if c in combined.columns
+                    c
+                    for c in ("trade_date", "index_code", "ticker")
+                    if c in combined.columns
                 ]
                 if sort_cols:
                     combined = combined.sort_values(
