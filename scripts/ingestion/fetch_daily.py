@@ -39,6 +39,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="目标交易日（YYYY-MM-DD 或 YYYYMMDD，默认取本地日历最近交易日或今日）",
     )
     parser.add_argument(
+        "--asset-type",
+        default=None,
+        help="目标资产/数据类型（单表别名，支持 51 张规范表名或旧短名如 bars_daily）",
+    )
+    parser.add_argument(
         "--tables",
         default=None,
         help="逗号分隔的目标表名（支持 51 张规范表名或旧别名，默认 cn_stock_bars_daily）",
@@ -111,7 +116,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     data_root = Path(args.data_root)
     try:
-        tables = resolve_tables(args.tables, args.group)
+        tables_arg = args.tables
+        if args.asset_type:
+            tables_arg = (
+                f"{args.asset_type},{tables_arg}" if tables_arg else args.asset_type
+            )
+        tables = resolve_tables(tables_arg, args.group)
         trade_date = (
             parse_date(args.date) if args.date else latest_trade_date(data_root)
         )
