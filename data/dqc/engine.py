@@ -33,6 +33,7 @@ from pandera.pandas import DataFrameSchema
 
 from core.config import DATA_ROOT
 from data.dqc import report
+from data.dqc.issue import generate_issues, save_issues
 from data.dqc.notify import notify_dqc_event
 from data.dqc.severity import (
     DQC_THRESHOLDS_PATH,
@@ -686,10 +687,26 @@ def ingest_with_dqc(
         run_type=run_type,
     )
 
+    issue_source = (
+        source_tag.split(":", 1)[0]
+        if source_tag
+        else str(merged_overrides.get("source") or "unknown")
+    )
+
     if rejected:
         # 拒收前先写入报告，确保无数据落盘时仍有审计记录
         report.append_detail(detail_rows, data_root=data_root)
         report.append_summary(summary_row, data_root=data_root)
+        if run_type != "debug":
+            issues = generate_issues(
+                evaluation,
+                asset_type=canonical,
+                trade_date=data_date,
+                source=issue_source,
+                run_id=run_id,
+                total_rows=len(df),
+            )
+            save_issues(issues, data_root=data_root)
         _reject_batch(
             df,
             data_date,
@@ -759,6 +776,16 @@ def ingest_with_dqc(
         report.purge_debug_runs(data_root, data_date=data_date, table=table)
     report.append_detail(detail_rows, data_root=data_root)
     report.append_summary(summary_row, data_root=data_root)
+    if run_type != "debug":
+        issues = generate_issues(
+            evaluation,
+            asset_type=canonical,
+            trade_date=data_date,
+            source=issue_source,
+            run_id=run_id,
+            total_rows=len(df),
+        )
+        save_issues(issues, data_root=data_root)
     logger.info(
         "DQC ingest ok: %s %s rows %d -> %d, drop_rate %.4f, flagged_rate %.4f",
         table,

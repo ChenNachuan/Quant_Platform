@@ -2481,6 +2481,10 @@ def run_cross_check_for_date(
             )
         level = respond(res)
         save_cross_check_result(res, level, data_root=data_root)
+        from data.dqc.issue import generate_cross_check_issues, save_issues
+
+        cc_issues = generate_cross_check_issues(res)
+        save_issues(cc_issues, data_root=data_root)
         levels[backup] = level
     return levels
 
