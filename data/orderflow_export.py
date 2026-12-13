@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,81 @@ BINARY_EVENT_DTYPE = np.dtype(
     ]
 )
 assert BINARY_EVENT_DTYPE.itemsize == 48
+
+# 与 Quant_cpp/python/bind.cpp::PYBIND11_NUMPY_DTYPE(ofe::Event, ...) 严格 48 字节对齐（无显式 reserved 字段）
+PY_EVENT_DTYPE = np.dtype(
+    [
+        ("timestamp", "<u8"),
+        ("seq", "<u8"),
+        ("order_id", "<u8"),
+        ("price", "<i8"),
+        ("volume", "<i8"),
+        ("type", "u1"),
+        ("side", "i1"),
+    ],
+    align=True,
+)
+assert PY_EVENT_DTYPE.itemsize == 48
+
+_DEFAULT_QUANT_CPP_PY = Path(
+    "/Users/nachuan/Documents/Quant_cpp/build/python-release/python"
+)
+
+
+def import_orderflow_engine():
+    """按需导入 ``Quant_cpp`` pybind11 扩展 ``orderflow_engine``。"""
+    try:
+        import orderflow_engine as oe  # type: ignore[import-not-found]
+
+        return oe
+    except ImportError:
+        if (
+            _DEFAULT_QUANT_CPP_PY.exists()
+            and str(_DEFAULT_QUANT_CPP_PY) not in sys.path
+        ):
+            sys.path.insert(0, str(_DEFAULT_QUANT_CPP_PY))
+        import orderflow_engine as oe  # type: ignore[import-not-found]
+
+        return oe
+
+
+def events_arrays_to_py_array(
+    timestamp: np.ndarray,
+    seq: np.ndarray,
+    order_id: np.ndarray,
+    price: np.ndarray,
+    volume: np.ndarray,
+    event_type: np.ndarray,
+    side: np.ndarray,
+) -> np.ndarray:
+    """将连续列向量零拷贝封装为 ``orderflow_engine.extract_features`` 所需的 48B 结构化数组。"""
+    n = len(timestamp)
+    arr = np.empty(n, dtype=PY_EVENT_DTYPE)
+    if n == 0:
+        return arr
+    arr["timestamp"] = np.asarray(timestamp, dtype=np.uint64)
+    arr["seq"] = np.asarray(seq, dtype=np.uint64)
+    arr["order_id"] = np.asarray(order_id, dtype=np.uint64)
+    arr["price"] = np.asarray(price, dtype=np.int64)
+    arr["volume"] = np.asarray(volume, dtype=np.int64)
+    arr["type"] = np.asarray(event_type, dtype=np.uint8)
+    arr["side"] = np.asarray(side, dtype=np.int8)
+    return arr
+
+
+def events_df_to_py_array(events_df: pd.DataFrame) -> np.ndarray:
+    """将标准化 ``cn_stock_orderflow_events`` DataFrame 转为 ``orderflow_engine`` 48B 结构化数组。"""
+    if len(events_df) == 0:
+        return np.empty(0, dtype=PY_EVENT_DTYPE)
+    return events_arrays_to_py_array(
+        events_df["timestamp"].to_numpy(dtype=np.uint64, copy=False),
+        events_df["seq"].to_numpy(dtype=np.uint64, copy=False),
+        events_df["order_id"].to_numpy(dtype=np.uint64, copy=False),
+        events_df["price"].to_numpy(dtype=np.int64, copy=False),
+        events_df["volume"].to_numpy(dtype=np.int64, copy=False),
+        events_df["event_type"].to_numpy(dtype=np.uint8, copy=False),
+        events_df["side"].to_numpy(dtype=np.int8, copy=False),
+    )
 
 
 def events_df_to_binary_array(events_df: pd.DataFrame) -> np.ndarray:
