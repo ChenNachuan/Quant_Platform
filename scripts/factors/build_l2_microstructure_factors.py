@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""使用 Quant_cpp ``orderflow_engine`` 流式构建 16 维 L2 微观结构日频因子。"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from core.config import get_data_root  # noqa: E402
+from data.orderflow_export import import_orderflow_engine  # noqa: E402
+from factor_library.stock import orderflow_microstructure as _om  # noqa: E402
+from factor_library.stock.orderflow_microstructure import (  # noqa: E402
+    MICROSTRUCTURE_FACTOR_NAMES,
+    compute_ticker_day_microstructure,
+)
+from research.factor.storage import save_factor_full  # noqa: E402
+
+_FACTORS_BY_NAME = {
+    cls().name: cls()
+    for cls in (
+        getattr(_om, "".join(p.capitalize() for p in n.split("_")))
+        for n in MICROSTRUCTURE_FACTOR_NAMES
+    )
+}
+
+_EVENT_COLS = [
+    "ticker",
+    "timestamp",
+    "seq",
+    "order_id",
+    "price",
+    "volume",
+    "event_type",
+    "side",
+]
+
+
+def _list_event_files(data_root: Path, start: str, end: str) -> list[Path]:
+    events_dir = data_root / "asset" / "cn_stock_orderflow_events"
+    if not events_dir.exists():
+        return []
+    out: list[Path] = []
+    for p in sorted(events_dir.glob("*.parquet")):
+        if p.name.startswith("._"):
+            continue
+        stem = p.stem
+        if len(stem) == 10 and start <= stem <= end:
+            out.append(p)
+    return out
+
+
+def process_single_day(
+    parquet_path: Path,
+    *,
+    snapshot_interval_ms: int = 3_000,
+    tick_size: int = 100,
+) -> pd.DataFrame:
+    """按 Row Group 流式读取单日 L2 事件表并用 C++ ``orderflow_engine`` 提取 16 维日频因子。"""
+    oe = import_orderflow_engine()
+    pf = pq.ParquetFile(parquet_path)
+    trade_date = pd.Timestamp(parquet_path.stem)
+    rows: list[dict[str, object]] = []
+
+    for rg_idx in range(pf.num_row_groups):
+        table = pf.read_row_group(rg_idx, columns=_EVENT_COLS)
+        if table.num_rows == 0:
+            continue
+
+        tickers_arr = table.column("ticker").to_numpy(zero_copy_only=False)
+        ts_arr = (
+            table.column("timestamp")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.uint64, copy=False)
+        )
+        seq_arr = (
+            table.column("seq")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.uint64, copy=False)
+        )
+        oid_arr = (
+            table.column("order_id")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.uint64, copy=False)
+        )
+        px_arr = (
+            table.column("price")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.int64, copy=False)
+        )
+        vol_arr = (
+            table.column("volume")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.int64, copy=False)
+        )
+        ev_arr = (
+            table.column("event_type")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.uint8, copy=False)
+        )
+        sd_arr = (
+            table.column("side")
+            .to_numpy(zero_copy_only=False)
+            .astype(np.int8, copy=False)
+        )
+
+        # 快速路径：build_orderflow_l2.py 落盘时每个 Row Group 为单标的且已按 seq 排好序
+        if tickers_arr[0] == tickers_arr[-1]:
+            if len(seq_arr) > 1 and np.any(seq_arr[1:] < seq_arr[:-1]):
+                order = np.argsort(seq_arr, kind="mergesort")
+                ts_arr, seq_arr, oid_arr = ts_arr[order], seq_arr[order], oid_arr[order]
+                px_arr, vol_arr, ev_arr, sd_arr = (
+                    px_arr[order],
+                    vol_arr[order],
+                    ev_arr[order],
+                    sd_arr[order],
+                )
+            res = compute_ticker_day_microstructure(
+                ts_arr,
+                seq_arr,
+                oid_arr,
+                px_arr,
+                vol_arr,
+                ev_arr,
+                sd_arr,
+                oe_module=oe,
+                snapshot_interval_ms=snapshot_interval_ms,
+                tick_size=tick_size,
+            )
+            res["date"] = trade_date
+            res["ticker"] = str(tickers_arr[0])
+            rows.append(res)
+            continue
+
+        # 兜底路径：若 Row Group 内含多只标的则按标的分片
+        boundaries = np.flatnonzero(tickers_arr[1:] != tickers_arr[:-1]) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [len(tickers_arr)]))
+        for s, e in zip(starts.tolist(), ends.tolist()):
+            sub_seq = seq_arr[s:e]
+            if len(sub_seq) > 1 and np.any(sub_seq[1:] < sub_seq[:-1]):
+                order = np.argsort(sub_seq, kind="mergesort")
+                res = compute_ticker_day_microstructure(
+                    ts_arr[s:e][order],
+                    sub_seq[order],
+                    oid_arr[s:e][order],
+                    px_arr[s:e][order],
+                    vol_arr[s:e][order],
+                    ev_arr[s:e][order],
+                    sd_arr[s:e][order],
+                    oe_module=oe,
+                    snapshot_interval_ms=snapshot_interval_ms,
+                    tick_size=tick_size,
+                )
+            else:
+                res = compute_ticker_day_microstructure(
+                    ts_arr[s:e],
+                    sub_seq,
+                    oid_arr[s:e],
+                    px_arr[s:e],
+                    vol_arr[s:e],
+                    ev_arr[s:e],
+                    sd_arr[s:e],
+                    oe_module=oe,
+                    snapshot_interval_ms=snapshot_interval_ms,
+                    tick_size=tick_size,
+                )
+            res["date"] = trade_date
+            res["ticker"] = str(tickers_arr[s])
+            rows.append(res)
+
+    if not rows:
+        return pd.DataFrame(columns=["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES])
+    out = pd.DataFrame(rows, columns=["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES])
+    return out.drop_duplicates(subset=["date", "ticker"], keep="last").reset_index(
+        drop=True
+    )
+
+
+def _process_and_cache_day(args_tuple: tuple[str, str]) -> tuple[str, int, float]:
+    path_str, cache_str = args_tuple
+    t0 = time.perf_counter()
+    day_df = process_single_day(Path(path_str))
+    tmp_path = Path(cache_str).with_suffix(".parquet.tmp")
+    day_df.to_parquet(tmp_path, index=False)
+    tmp_path.replace(cache_str)
+    return Path(path_str).stem, len(day_df), time.perf_counter() - t0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Build 16 L2 microstructure factors via Quant_cpp."
+    )
+    parser.add_argument("--start", default="2025-01-01")
+    parser.add_argument("--end", default="2025-06-30")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+
+    data_root = get_data_root()
+    files = _list_event_files(data_root, args.start, args.end)
+    if args.limit > 0:
+        files = files[: args.limit]
+    if not files:
+        print("No event parquet files found.")
+        return
+
+    cache_dir = data_root / "factors" / "daily" / "_l2_micro_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    pending: list[tuple[str, str]] = []
+    for path in files:
+        cache_file = cache_dir / f"{path.stem}.parquet"
+        if args.resume and cache_file.exists():
+            continue
+        pending.append((str(path), str(cache_file)))
+
+    t_all = time.perf_counter()
+    print(
+        f"Total files: {len(files)}, cached: {len(files) - len(pending)}, pending: {len(pending)}, workers: {args.workers}",
+        flush=True,
+    )
+
+    if pending:
+        if args.workers <= 1:
+            for idx, item in enumerate(pending, 1):
+                stem, n_tickers, elapsed = _process_and_cache_day(item)
+                print(
+                    f"[{idx}/{len(pending)}] {stem}: {n_tickers} tickers in {elapsed:.1f}s",
+                    flush=True,
+                )
+        else:
+            with ProcessPoolExecutor(max_workers=args.workers) as pool:
+                futures = [
+                    pool.submit(_process_and_cache_day, item) for item in pending
+                ]
+                for idx, fut in enumerate(as_completed(futures), 1):
+                    stem, n_tickers, elapsed = fut.result()
+                    print(
+                        f"[{idx}/{len(pending)}] {stem}: {n_tickers} tickers in {elapsed:.1f}s",
+                        flush=True,
+                    )
+
+    cache_files = sorted(
+        p for p in cache_dir.glob("*.parquet") if not p.name.startswith("._")
+    )
+    full = pd.concat([pd.read_parquet(p) for p in cache_files], ignore_index=True)
+    full["date"] = pd.to_datetime(full["date"])
+    full = full.sort_values(["date", "ticker"], kind="mergesort").reset_index(drop=True)
+
+    for name in MICROSTRUCTURE_FACTOR_NAMES:
+        factor_df = full[["date", "ticker", name]].copy()
+        save_factor_full(_FACTORS_BY_NAME[name], factor_df)
+        print(f"Saved {name}: {len(factor_df):,} rows", flush=True)
+
+    print(
+        f"All 16 L2 microstructure factors saved in {time.perf_counter() - t_all:.1f}s"
+    )
+
+
+if __name__ == "__main__":
+    main()
