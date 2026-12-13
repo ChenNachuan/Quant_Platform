@@ -51,7 +51,14 @@ _SUPPORTED_DATASETS = [
     "stock_basic",
     "index_basic",
     "corporate_actions",
+    "fundamental_income",
+    "fundamental_balance",
+    "fundamental_cashflow",
+    "fundamental_indicator",
+    "auction",
+    "limit_pool",
     "etf",
+    "etf_fundamental",
     "index",
     "futures",
     "option",
@@ -61,8 +68,14 @@ _SUPPORTED_DATASETS = [
 _META_DATASET_MAP: dict[str, str] = {
     "stock": "a-share",
     "stock_basic": "a-share",
+    "fundamental_income": "a-share",
+    "fundamental_balance": "a-share",
+    "fundamental_cashflow": "a-share",
+    "fundamental_indicator": "a-share",
+    "auction": "a-share",
     "index_basic": "a-share-index",
     "etf": "fund-etf",
+    "etf_fundamental": "fund-etf",
     "index": "a-share-index",
     "futures": "futures",
     "option": "options",
@@ -249,6 +262,20 @@ class StraightFlushAdapter(SourceAdapter):
             df = self._fetch_meta_list("a-share-index")
         elif dataset == "corporate_actions":
             df = self._fetch_corporate_actions(trade_date)
+        elif dataset in (
+            "fundamental_income",
+            "fundamental_balance",
+            "fundamental_cashflow",
+        ):
+            df = self._fetch_financial_statements(dataset, trade_date)
+        elif dataset == "fundamental_indicator":
+            df = self._fetch_financial_indicators(trade_date)
+        elif dataset == "auction":
+            df = self._fetch_auction(trade_date)
+        elif dataset == "limit_pool":
+            df = self._fetch_limit_pool(trade_date)
+        elif dataset == "etf_fundamental":
+            df = self._fetch_etf_fundamental(trade_date)
         else:
             start_ms, end_ms = _shanghai_day_bounds_ms(trade_date)
             thscodes = self._resolve_thscodes(dataset)
@@ -480,6 +507,125 @@ class StraightFlushAdapter(SourceAdapter):
                 .reset_index(drop=True)
             )
         return df
+
+    def _fetch_financial_statements(
+        self, dataset: str, trade_date: date
+    ) -> pd.DataFrame:
+        endpoint_map = {
+            "fundamental_income": "/api/a-share/financials/income-statements-batch",
+            "fundamental_balance": "/api/a-share/financials/balance-sheets-batch",
+            "fundamental_cashflow": "/api/a-share/financials/cash-flow-statements-batch",
+        }
+        endpoint = endpoint_map[dataset]
+        thscodes = self._resolve_thscodes(dataset)
+        start_ms, end_ms = _shanghai_day_bounds_ms(trade_date)
+        rows: list[dict[str, Any]] = []
+        for idx in range(0, len(thscodes), _BATCH_SIZE):
+            batch = thscodes[idx : idx + _BATCH_SIZE]
+            payload = self._request_json(
+                endpoint,
+                params={
+                    "thscodes": ",".join(batch),
+                    "period": "quarterly",
+                    "start": start_ms,
+                    "end": end_ms,
+                },
+            )
+            items = (payload.get("data") or {}).get("item") or []
+            for item in items:
+                if isinstance(item, dict):
+                    rows.append(item)
+        return pd.DataFrame(rows)
+
+    def _fetch_financial_indicators(self, trade_date: date) -> pd.DataFrame:
+        q_idx = (trade_date.month - 1) // 3 + 1
+        report = f"{trade_date.year}-{q_idx}"
+        thscodes = self._resolve_thscodes("fundamental_indicator")
+        rows: list[dict[str, Any]] = []
+        for code in thscodes:
+            payload = self._request_json(
+                "/api/a-share/financials/indicators",
+                params={"thscode": code, "report": report},
+            )
+            data = payload.get("data") or {}
+            flat: dict[str, Any] = {
+                "thscode": data.get("thscode", code),
+                "report": data.get("report", report),
+                "report_date": trade_date.strftime("%Y-%m-%d"),
+                "ann_date": trade_date.strftime("%Y-%m-%d"),
+            }
+            for ab in data.get("abilities") or []:
+                for ind in ab.get("indicators") or []:
+                    key = ind.get("index_id")
+                    if key:
+                        flat[key] = ind.get("value")
+            if len(flat) > 4:
+                rows.append(flat)
+        return pd.DataFrame(rows)
+
+    def _fetch_auction(self, trade_date: date) -> pd.DataFrame:
+        thscodes = self._resolve_thscodes("auction")
+        rows: list[dict[str, Any]] = []
+        date_str = trade_date.strftime("%Y-%m-%d")
+        for idx in range(0, len(thscodes), 100):
+            batch = thscodes[idx : idx + 100]
+            payload = self._request_json(
+                "/api/a-share/auction/snapshot",
+                params={"thscodes": ",".join(batch), "stage": "final"},
+            )
+            items = (payload.get("data") or {}).get("item") or []
+            for item in items:
+                if isinstance(item, dict):
+                    row = dict(item)
+                    row.setdefault("trade_date", date_str)
+                    rows.append(row)
+        return pd.DataFrame(rows)
+
+    def _fetch_limit_pool(self, trade_date: date) -> pd.DataFrame:
+        start_ms, _ = _shanghai_day_bounds_ms(trade_date)
+        date_str = trade_date.strftime("%Y-%m-%d")
+        endpoints = (
+            ("up", "/api/a-share/special-data/limit-up-pool"),
+            ("down", "/api/a-share/special-data/limit-down-pool"),
+            ("break", "/api/a-share/special-data/limit-break-pool"),
+        )
+        rows: list[dict[str, Any]] = []
+        for pool_type, endpoint in endpoints:
+            page = 1
+            while True:
+                payload = self._request_json(
+                    endpoint,
+                    params={"date_ms": start_ms, "page": page, "size": 200},
+                )
+                items = (payload.get("data") or {}).get("item") or []
+                for item in items:
+                    if isinstance(item, dict):
+                        row = dict(item)
+                        row["pool_type"] = pool_type
+                        row.setdefault("trade_date", date_str)
+                        rows.append(row)
+                if len(items) < 200:
+                    break
+                page += 1
+        return pd.DataFrame(rows)
+
+    def _fetch_etf_fundamental(self, trade_date: date) -> pd.DataFrame:
+        thscodes = self._resolve_thscodes("etf_fundamental")
+        date_str = trade_date.strftime("%Y-%m-%d")
+        rows: list[dict[str, Any]] = []
+        for code in thscodes:
+            payload = self._request_json(
+                "/api/fund/performance/nav",
+                params={"thscode": code, "range": "week", "nav_type": "unit,adj"},
+            )
+            items = (payload.get("data") or {}).get("item") or []
+            for item in items:
+                if isinstance(item, dict):
+                    row = dict(item)
+                    row.setdefault("thscode", code)
+                    if str(row.get("nav_date", ""))[:10] == date_str:
+                        rows.append(row)
+        return pd.DataFrame(rows)
 
     def health_check(self) -> bool:
         """通过轻量级代码列表接口探测鉴权与连通性。"""

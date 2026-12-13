@@ -55,9 +55,25 @@ _DATASET_TO_SKU: dict[str, tuple[str, str | None]] = {
     "stock": ("cn_daily_full", None),
     "stock_minute": ("stocks_1m", None),
     "fundamental": ("cn_valuation_1d", None),
+    "fundamental_income": ("cn_fin_statements", "income/full"),
+    "fundamental_balance": ("cn_fin_statements", "balance/full"),
+    "fundamental_cashflow": ("cn_fin_statements", "cashflow/full"),
+    "fundamental_indicator": ("cn_financial_indicator", None),
+    "fundamental_segment": ("cn_revenue_segment", None),
+    "fundamental_consensus": ("cn_estimates", "consensus_pit_daily/full"),
     "daily_status": ("cn_limit_flag", "limits/full"),
     "corporate_actions": ("cn_dividend", None),
+    "restricted_release": ("cn_restricted_release", "share_float/full"),
+    "repurchase": ("cn_equity_events", "repurchase/full"),
+    "holder_trade": ("cn_equity_events", "stk_holdertrade/full"),
+    "pledge": ("cn_equity_events", "pledge/full"),
+    "auction": ("cn_auction_1d", None),
+    "limit_pool": ("cn_limitupdown_1d", None),
+    "chips_perf": ("cn_chips", "cyq_perf/full"),
     "etf": ("cn_etf_1d", None),
+    "etf_minute": ("cn_etf_1m", None),
+    "etf_fundamental": ("imai_etf", None),
+    "etf_tick": ("cn_etf_tick", None),
     "index": ("cn_index_1d", None),
     "index_basic": ("cn_sw_index", "index_info/full"),
     "industry": ("cn_sw_index", "index_member_history/full"),
@@ -495,7 +511,17 @@ class QdcAdapter(SourceAdapter):
                 date_col = next(
                     (
                         c
-                        for c in ("trade_date", "trade_day", "d", "date")
+                        for c in (
+                            "trade_date",
+                            "trade_day",
+                            "d",
+                            "date",
+                            "notice_date",
+                            "NOTICE_DATE",
+                            "ann_date",
+                            "float_date",
+                            "report_date",
+                        )
                         if c in schema_names
                     ),
                     None,
@@ -713,6 +739,64 @@ class QdcAdapter(SourceAdapter):
         out["hfq_factor"] = mapped.fillna(1.0).astype("float64").values
         return out
 
+    def _fetch_cli_etf_fundamental(
+        self, data_root: Path, trade_date: date
+    ) -> pd.DataFrame:
+        self._maybe_sync_cli(data_root, "imai_etf", "full", trade_date)
+        imai_dir = data_root / "imai_etf" / "full"
+        if not imai_dir.is_dir():
+            raise FileNotFoundError(
+                f"QDC local dataset directory not found: {imai_dir}"
+            )
+        df = self._read_cli_date_slice(imai_dir, trade_date)
+        if df.empty:
+            return df
+
+        if "exchange" in df.columns and "code" in df.columns:
+            ex = df["exchange"].astype(str).str.upper()
+            etf_t = (
+                df["etf_type"].astype(str)
+                if "etf_type" in df.columns
+                else pd.Series("", index=df.index)
+            )
+            code_s = df["code"].astype(str).str.strip()
+            mask = (ex == "SSE") | (
+                (ex == "SZSE")
+                & (etf_t == "ETF")
+                & (~code_s.isin(["159002", "159004", "159006"]))
+            )
+            df = df[mask].copy()
+        if df.empty:
+            return df
+
+        etf_dir = data_root / "cn_etf_1d" / "full"
+        if etf_dir.is_dir():
+            px_df = self._read_cli_date_slice(etf_dir, trade_date)
+            if not px_df.empty and "close" in px_df.columns:
+                sym_col = "symbol" if "symbol" in px_df.columns else "ticker"
+                if sym_col in px_df.columns:
+                    px_map = (
+                        px_df.assign(
+                            _norm_ticker=px_df[sym_col]
+                            .astype(str)
+                            .map(
+                                lambda v: _canonicalize_qdc_code(v, fix_bse_xshe=False)
+                            )
+                        )
+                        .drop_duplicates(subset=["_norm_ticker"], keep="last")
+                        .set_index("_norm_ticker")["close"]
+                    )
+                    ex_suffix = (
+                        df["exchange"]
+                        .astype(str)
+                        .str.upper()
+                        .map({"SSE": ".SH", "SZSE": ".SZ"})
+                        .fillna("")
+                    )
+                    df_tickers = df["code"].astype(str).str.strip() + ex_suffix
+                    df["close"] = pd.to_numeric(df_tickers.map(px_map), errors="coerce")
+        return df.reset_index(drop=True)
+
     def _fetch_cli(self, dataset: str, trade_date: date) -> pd.DataFrame:
         data_root = self._resolve_cli_data_root()
         if dataset == "corporate_actions":
@@ -723,6 +807,8 @@ class QdcAdapter(SourceAdapter):
             return self._fetch_cli_industry(data_root, trade_date)
         if dataset == "index_basic":
             return self._fetch_cli_index_basic(data_root, trade_date)
+        if dataset == "etf_fundamental":
+            return self._fetch_cli_etf_fundamental(data_root, trade_date)
 
         sku, table = _DATASET_TO_SKU[dataset]
         subtable = table or "full"
@@ -730,6 +816,8 @@ class QdcAdapter(SourceAdapter):
 
         dataset_dir = data_root / sku / subtable
         if not dataset_dir.is_dir():
+            if dataset == "pledge" and self._local_dir is not None:
+                return pd.DataFrame()
             raise FileNotFoundError(
                 f"QDC local dataset directory not found: {dataset_dir}"
             )

@@ -52,6 +52,22 @@ TABLE_ALIASES: dict[str, str] = {
     "index": "cn_stock_index_bars_daily",
     "stock_index_bars_daily": "cn_stock_index_bars_daily",
     "cn_stock_index_bars_daily": "cn_stock_index_bars_daily",
+    "fundamental_income": "cn_stock_fundamental_income",
+    "cn_stock_fundamental_income": "cn_stock_fundamental_income",
+    "fundamental_balance": "cn_stock_fundamental_balance",
+    "cn_stock_fundamental_balance": "cn_stock_fundamental_balance",
+    "fundamental_cashflow": "cn_stock_fundamental_cashflow",
+    "cn_stock_fundamental_cashflow": "cn_stock_fundamental_cashflow",
+    "restricted_release": "cn_stock_restricted_release",
+    "cn_stock_restricted_release": "cn_stock_restricted_release",
+    "pledge": "cn_stock_pledge",
+    "cn_stock_pledge": "cn_stock_pledge",
+    "etf_fundamental": "cn_etf_fundamental",
+    "cn_etf_fundamental": "cn_etf_fundamental",
+    "etf_minute": "cn_etf_bars_minute",
+    "cn_etf_bars_minute": "cn_etf_bars_minute",
+    "etf_tick": "cn_etf_tick",
+    "cn_etf_tick": "cn_etf_tick",
     "option": "option_basic",
     "option_basic": "option_basic",
 }
@@ -61,9 +77,17 @@ SUPPORTED_TABLES = (
     "cn_stock_basic",
     "cn_stock_bars_daily",
     "cn_stock_bars_minute",
+    "cn_stock_fundamental_income",
+    "cn_stock_fundamental_balance",
+    "cn_stock_fundamental_cashflow",
     "cn_stock_daily_status",
     "cn_stock_corporate_actions",
+    "cn_stock_restricted_release",
+    "cn_stock_pledge",
     "cn_etf_bars_daily",
+    "cn_etf_bars_minute",
+    "cn_etf_fundamental",
+    "cn_etf_tick",
     "cn_stock_index_bars_daily",
     "option_basic",
 )
@@ -1068,6 +1092,165 @@ def main(argv: Sequence[str] | None = None) -> int:
                 df = _pull_option_basic(base_data, info_data, local_path_str)
                 if df.empty:
                     raise RuntimeError("option_basic 返回空数据")
+                atomic_write_parquet(df, out_path)
+                update_watermark(data_root, table, end.strftime("%Y-%m-%d"))
+                print(
+                    f"写入 {table} {end.isoformat()}: {len(df)} 行 -> {out_path}",
+                    flush=True,
+                )
+            elif table in (
+                "cn_stock_fundamental_income",
+                "cn_stock_fundamental_balance",
+                "cn_stock_fundamental_cashflow",
+            ):
+                out_path = raw_target_path(data_root, table, end)
+                if out_path.exists() and not args.force:
+                    print(f"跳过已存在 raw: {out_path}", flush=True)
+                    continue
+                code_list = _resolve_code_list(
+                    base_data, "EXTRA_STOCK_A", start, end, local_path_str, tickers
+                )
+                method_name = {
+                    "cn_stock_fundamental_income": "get_income",
+                    "cn_stock_fundamental_balance": "get_balance_sheet",
+                    "cn_stock_fundamental_cashflow": "get_cash_flow",
+                }[table]
+                fn = getattr(info_data, method_name)
+                parts: list[pd.DataFrame] = []
+                for idx in range(0, len(code_list), STOCK_INFO_BATCH_SIZE):
+                    batch = code_list[idx : idx + STOCK_INFO_BATCH_SIZE]
+                    res = fn(
+                        batch,
+                        local_path=local_path_str,
+                        is_local=False,
+                        begin_date=to_ymd_int(start),
+                        end_date=to_ymd_int(end),
+                    )
+                    if isinstance(res, dict):
+                        parts.extend(
+                            v
+                            for v in res.values()
+                            if isinstance(v, pd.DataFrame) and not v.empty
+                        )
+                    elif isinstance(res, pd.DataFrame) and not res.empty:
+                        parts.append(res)
+                df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+                atomic_write_parquet(df, out_path)
+                update_watermark(data_root, table, end.strftime("%Y-%m-%d"))
+                print(
+                    f"写入 {table} {end.isoformat()}: {len(df)} 行 -> {out_path}",
+                    flush=True,
+                )
+            elif table in ("cn_stock_restricted_release", "cn_stock_pledge"):
+                out_path = raw_target_path(data_root, table, end)
+                if out_path.exists() and not args.force:
+                    print(f"跳过已存在 raw: {out_path}", flush=True)
+                    continue
+                code_list = _resolve_code_list(
+                    base_data, "EXTRA_STOCK_A", start, end, local_path_str, tickers
+                )
+                fn = (
+                    info_data.get_equity_restricted
+                    if table == "cn_stock_restricted_release"
+                    else info_data.get_equity_pledge_freeze
+                )
+                parts = []
+                for idx in range(0, len(code_list), STOCK_INFO_BATCH_SIZE):
+                    batch = code_list[idx : idx + STOCK_INFO_BATCH_SIZE]
+                    res = fn(batch, local_path=local_path_str, is_local=False)
+                    if isinstance(res, dict):
+                        parts.extend(
+                            v
+                            for v in res.values()
+                            if isinstance(v, pd.DataFrame) and not v.empty
+                        )
+                    elif isinstance(res, pd.DataFrame) and not res.empty:
+                        parts.append(res)
+                df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+                atomic_write_parquet(df, out_path)
+                update_watermark(data_root, table, end.strftime("%Y-%m-%d"))
+                print(
+                    f"写入 {table} {end.isoformat()}: {len(df)} 行 -> {out_path}",
+                    flush=True,
+                )
+            elif table == "cn_etf_fundamental":
+                out_path = raw_target_path(data_root, table, end)
+                if out_path.exists() and not args.force:
+                    print(f"跳过已存在 raw: {out_path}", flush=True)
+                    continue
+                code_list = _resolve_code_list(
+                    base_data, "EXTRA_ETF", start, end, local_path_str, tickers
+                )
+                res = info_data.get_fund_nav(
+                    code_list,
+                    local_path=local_path_str,
+                    is_local=False,
+                    begin_date=to_ymd_int(start),
+                    end_date=to_ymd_int(end),
+                )
+                if isinstance(res, dict):
+                    parts = [
+                        v
+                        for v in res.values()
+                        if isinstance(v, pd.DataFrame) and not v.empty
+                    ]
+                    df = (
+                        pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+                    )
+                elif isinstance(res, pd.DataFrame):
+                    df = res
+                else:
+                    df = pd.DataFrame()
+                atomic_write_parquet(df, out_path)
+                update_watermark(data_root, table, end.strftime("%Y-%m-%d"))
+                print(
+                    f"写入 {table} {end.isoformat()}: {len(df)} 行 -> {out_path}",
+                    flush=True,
+                )
+            elif table == "cn_etf_bars_minute":
+                code_list = _resolve_code_list(
+                    base_data, "EXTRA_ETF", start, end, local_path_str, tickers
+                )
+                kline_dict = market_data.query_kline(
+                    code_list,
+                    begin_date=to_ymd_int(start),
+                    end_date=to_ymd_int(end),
+                    period=ad.Period.min1.value,
+                )
+                parts = [
+                    v
+                    for v in (kline_dict or {}).values()
+                    if isinstance(v, pd.DataFrame) and not v.empty
+                ]
+                df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+                if not df.empty:
+                    _save_daily_slices(
+                        df,
+                        table=table,
+                        start=start,
+                        end=end,
+                        data_root=data_root,
+                        force=args.force,
+                    )
+            elif table == "cn_etf_tick":
+                out_path = raw_target_path(data_root, table, end)
+                if out_path.exists() and not args.force:
+                    print(f"跳过已存在 raw: {out_path}", flush=True)
+                    continue
+                code_list = _resolve_code_list(
+                    base_data, "EXTRA_ETF", start, end, local_path_str, tickers
+                )
+                tick_dict = market_data.query_tick(
+                    code_list,
+                    begin_date=to_ymd_int(start),
+                    end_date=to_ymd_int(end),
+                )
+                parts = [
+                    v
+                    for v in (tick_dict or {}).values()
+                    if isinstance(v, pd.DataFrame) and not v.empty
+                ]
+                df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
                 atomic_write_parquet(df, out_path)
                 update_watermark(data_root, table, end.strftime("%Y-%m-%d"))
                 print(

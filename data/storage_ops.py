@@ -399,6 +399,21 @@ def upsert_parquet_atomic(
                         sort_cols, kind="mergesort"
                     ).reset_index(drop=True)
                 to_write = schema.validate(_normalize_for_schema(combined, schema))
+        elif target.exists():
+            existing = pd.read_parquet(target)
+            if not existing.empty:
+                combined = (
+                    pd.concat([existing, validated], ignore_index=True)
+                    if not validated.empty
+                    else existing.reset_index(drop=True)
+                )
+                pk_cols = [c for c in (schema.unique or []) if c in combined.columns]
+                if pk_cols:
+                    combined = combined.drop_duplicates(subset=pk_cols, keep="last")
+                    combined = combined.sort_values(
+                        pk_cols, kind="mergesort"
+                    ).reset_index(drop=True)
+                to_write = schema.validate(_normalize_for_schema(combined, schema))
 
         try:
             kwargs = {**PARQUET_WRITE_CONFIG, **parquet_kwargs}

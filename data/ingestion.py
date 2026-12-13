@@ -1008,7 +1008,14 @@ def cross_source_check(
             "data/ingestion.py before cross-checking it"
         )
     cols_a, cols_b = set(df_a.columns), set(df_b.columns)
-    if {"ticker", "ex_date", "event_type"} <= cols_a and {
+    canonical = resolve_table_name(table)
+    schema_obj = SCHEMA.get(canonical)
+    pk_cols = (
+        list(schema_obj.unique) if schema_obj is not None and schema_obj.unique else []
+    )
+    if pk_cols and set(pk_cols) <= cols_a and set(pk_cols) <= cols_b:
+        join_keys = pk_cols
+    elif {"ticker", "ex_date", "event_type"} <= cols_a and {
         "ticker",
         "ex_date",
         "event_type",
@@ -1036,7 +1043,6 @@ def cross_source_check(
     skip_synthetic_adj = bool(df_a.attrs.get("synthetic_adjfactor")) or bool(
         df_b.attrs.get("synthetic_adjfactor")
     )
-    canonical = resolve_table_name(table)
     df_a, df_b = _apply_skip_rules(df_a, df_b, canonical)
 
     if df_a.duplicated(join_keys).any() or df_b.duplicated(join_keys).any():
@@ -1606,9 +1612,25 @@ TABLE_TO_ADAPTER_DATASET: dict[str, str] = _AliasedDict(
         "cn_stock_bars_daily": "stock",
         "cn_stock_bars_minute": "stock_minute",
         "cn_stock_fundamental": "fundamental",
+        "cn_stock_fundamental_income": "fundamental_income",
+        "cn_stock_fundamental_balance": "fundamental_balance",
+        "cn_stock_fundamental_cashflow": "fundamental_cashflow",
+        "cn_stock_fundamental_indicator": "fundamental_indicator",
+        "cn_stock_fundamental_segment": "fundamental_segment",
+        "cn_stock_fundamental_consensus": "fundamental_consensus",
         "cn_stock_daily_status": "daily_status",
         "cn_stock_corporate_actions": "corporate_actions",
+        "cn_stock_restricted_release": "restricted_release",
+        "cn_stock_repurchase": "repurchase",
+        "cn_stock_holder_trade": "holder_trade",
+        "cn_stock_pledge": "pledge",
+        "cn_stock_auction": "auction",
+        "cn_stock_limit_pool": "limit_pool",
+        "cn_stock_chips_perf": "chips_perf",
         "cn_etf_bars_daily": "etf",
+        "cn_etf_bars_minute": "etf_minute",
+        "cn_etf_fundamental": "etf_fundamental",
+        "cn_etf_tick": "etf_tick",
         "cn_stock_index_bars_daily": "index",
         "cn_stock_index_basic": "index_basic",
         "cn_stock_industry": "industry",
@@ -1740,15 +1762,28 @@ def _already_ingested(
         if not target.exists():
             return None
         try:
-            existing = pd.read_parquet(target, columns=["trade_date"])
+            schema_cols = pq.read_schema(target).names
         except Exception:  # noqa: BLE001
             return None
-        if existing.empty or "trade_date" not in existing.columns:
-            return None
-        dates = set(
-            pd.to_datetime(existing["trade_date"], errors="coerce").dt.date.dropna()
+        date_col = next(
+            (
+                c
+                for c in ("trade_date", "ann_date", "float_date", "report_date")
+                if c in schema_cols
+            ),
+            None,
         )
-        return target if trade_date in dates else None
+        if date_col is not None:
+            try:
+                existing = pd.read_parquet(target, columns=[date_col])
+            except Exception:  # noqa: BLE001
+                return None
+            if not existing.empty:
+                dates = set(
+                    pd.to_datetime(existing[date_col], errors="coerce").dt.date.dropna()
+                )
+                if trade_date in dates:
+                    return target
     from data.source_adapter import read_watermark
 
     wm = read_watermark(primary_source, canonical, Path(data_root))

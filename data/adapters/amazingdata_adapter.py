@@ -45,9 +45,17 @@ _DATASET_TO_TABLE: dict[str, str] = {
     "stock_basic": "cn_stock_basic",
     "stock": "cn_stock_bars_daily",
     "stock_minute": "cn_stock_bars_minute",
+    "fundamental_income": "cn_stock_fundamental_income",
+    "fundamental_balance": "cn_stock_fundamental_balance",
+    "fundamental_cashflow": "cn_stock_fundamental_cashflow",
     "daily_status": "cn_stock_daily_status",
     "corporate_actions": "cn_stock_corporate_actions",
+    "restricted_release": "cn_stock_restricted_release",
+    "pledge": "cn_stock_pledge",
     "etf": "cn_etf_bars_daily",
+    "etf_minute": "cn_etf_bars_minute",
+    "etf_fundamental": "cn_etf_fundamental",
+    "etf_tick": "cn_etf_tick",
     "index": "cn_stock_index_bars_daily",
     "option": "option_basic",
 }
@@ -62,9 +70,17 @@ class AmazingdataAdapter(SourceAdapter):
         "stock",
         "stock_minute",
         "stock_basic",
+        "fundamental_income",
+        "fundamental_balance",
+        "fundamental_cashflow",
         "daily_status",
         "corporate_actions",
+        "restricted_release",
+        "pledge",
         "etf",
+        "etf_minute",
+        "etf_fundamental",
+        "etf_tick",
         "index",
         "calendar",
         "option",
@@ -153,9 +169,28 @@ class AmazingdataAdapter(SourceAdapter):
             df = self._fetch_daily_status(ad, trade_date)
         elif dataset == "corporate_actions":
             df = self._fetch_corporate_actions(ad, trade_date)
+        elif dataset in (
+            "fundamental_income",
+            "fundamental_balance",
+            "fundamental_cashflow",
+        ):
+            df = self._fetch_financial_statement(ad, dataset, trade_date)
+        elif dataset == "restricted_release":
+            df = self._fetch_restricted_release(ad, trade_date)
+        elif dataset == "pledge":
+            df = self._fetch_pledge(ad, trade_date)
+        elif dataset == "etf_fundamental":
+            df = self._fetch_etf_fundamental(ad, trade_date)
         elif dataset == "option":
             df = self._fetch_option(ad, date_str)
-        elif dataset in ("stock_minute", "etf", "index", "calendar"):
+        elif dataset in (
+            "stock_minute",
+            "etf",
+            "etf_minute",
+            "etf_tick",
+            "index",
+            "calendar",
+        ):
             raise ValueError(
                 f"direct SDK fetch for {dataset!r} requires docker bridge mode"
             )
@@ -378,6 +413,97 @@ class AmazingdataAdapter(SourceAdapter):
                     sub["_action_kind"] = "rights"
                     parts.append(sub)
         return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    @staticmethod
+    def _concat_sdk_result(res: Any) -> pd.DataFrame:
+        if isinstance(res, dict):
+            frames = [
+                v for v in res.values() if isinstance(v, pd.DataFrame) and not v.empty
+            ]
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        if isinstance(res, pd.DataFrame):
+            return res
+        return pd.DataFrame()
+
+    def _fetch_financial_statement(
+        self, ad, dataset: str, trade_date: date
+    ) -> pd.DataFrame:
+        base_data = ad.get_base_data()
+        info_data = ad.get_info_data()
+        all_codes = list(base_data.get_code_list(security_type="EXTRA_STOCK_A"))
+        if not all_codes:
+            return pd.DataFrame()
+        method_name = {
+            "fundamental_income": "get_income",
+            "fundamental_balance": "get_balance_sheet",
+            "fundamental_cashflow": "get_cash_flow",
+        }[dataset]
+        fn = getattr(info_data, method_name)
+        ymd = int(trade_date.strftime("%Y%m%d"))
+        parts: list[pd.DataFrame] = []
+        for i in range(0, len(all_codes), _STOCK_BATCH_SIZE):
+            batch = all_codes[i : i + _STOCK_BATCH_SIZE]
+            res = fn(
+                batch,
+                local_path=self._local_path,
+                is_local=False,
+                begin_date=ymd,
+                end_date=ymd,
+            )
+            df = self._concat_sdk_result(res)
+            if not df.empty:
+                parts.append(df)
+        return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    def _fetch_restricted_release(self, ad, trade_date: date) -> pd.DataFrame:
+        base_data = ad.get_base_data()
+        info_data = ad.get_info_data()
+        all_codes = list(base_data.get_code_list(security_type="EXTRA_STOCK_A"))
+        if not all_codes:
+            return pd.DataFrame()
+        parts: list[pd.DataFrame] = []
+        for i in range(0, len(all_codes), _STOCK_BATCH_SIZE):
+            batch = all_codes[i : i + _STOCK_BATCH_SIZE]
+            res = info_data.get_equity_restricted(
+                batch, local_path=self._local_path, is_local=False
+            )
+            df = self._concat_sdk_result(res)
+            if not df.empty:
+                parts.append(df)
+        return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    def _fetch_pledge(self, ad, trade_date: date) -> pd.DataFrame:
+        base_data = ad.get_base_data()
+        info_data = ad.get_info_data()
+        all_codes = list(base_data.get_code_list(security_type="EXTRA_STOCK_A"))
+        if not all_codes:
+            return pd.DataFrame()
+        parts: list[pd.DataFrame] = []
+        for i in range(0, len(all_codes), _STOCK_BATCH_SIZE):
+            batch = all_codes[i : i + _STOCK_BATCH_SIZE]
+            res = info_data.get_equity_pledge_freeze(
+                batch, local_path=self._local_path, is_local=False
+            )
+            df = self._concat_sdk_result(res)
+            if not df.empty:
+                parts.append(df)
+        return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    def _fetch_etf_fundamental(self, ad, trade_date: date) -> pd.DataFrame:
+        base_data = ad.get_base_data()
+        info_data = ad.get_info_data()
+        etf_codes = list(base_data.get_code_list(security_type="EXTRA_ETF"))
+        if not etf_codes:
+            return pd.DataFrame()
+        ymd = int(trade_date.strftime("%Y%m%d"))
+        res = info_data.get_fund_nav(
+            etf_codes,
+            local_path=self._local_path,
+            is_local=False,
+            begin_date=ymd,
+            end_date=ymd,
+        )
+        return self._concat_sdk_result(res)
 
     def _fetch_option(self, ad, date_str: str) -> pd.DataFrame:
         """按每批 10 个代码分批拉取期权基础信息。"""

@@ -29,6 +29,7 @@ import pandas as pd
 from core.asset_rules import (
     PREFIX_EXCHANGE,
     validate_equity_ticker,
+    validate_etf_ticker,
     validate_index_ticker,
     validate_stock_ticker,
 )
@@ -50,9 +51,25 @@ _SUPPORTED_DATASETS = frozenset(
         "stock",
         "stock_minute",
         "fundamental",
+        "fundamental_income",
+        "fundamental_balance",
+        "fundamental_cashflow",
+        "fundamental_indicator",
+        "fundamental_segment",
+        "fundamental_consensus",
         "daily_status",
         "corporate_actions",
+        "restricted_release",
+        "repurchase",
+        "holder_trade",
+        "pledge",
+        "auction",
+        "limit_pool",
+        "chips_perf",
         "etf",
+        "etf_minute",
+        "etf_fundamental",
+        "etf_tick",
         "index",
         "index_basic",
         "industry",
@@ -844,6 +861,747 @@ def _normalize_index_basic(raw_df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _extract_valid_tickers(
+    raw_df: pd.DataFrame,
+    candidates: tuple[str, ...],
+    validator: Any = validate_stock_ticker,
+    *,
+    fix_bse_xshe: bool = True,
+) -> tuple[pd.Series, pd.Series]:
+    sym_col = next((c for c in candidates if c in raw_df.columns), None)
+    if sym_col is None:
+        empty_s = pd.Series([], dtype="object")
+        return empty_s, pd.Series([], dtype="bool")
+    raw_syms = raw_df[sym_col].astype(str)
+    sym_map = {
+        s: _safe_qdc_equity_ticker(s, fix_bse_xshe=fix_bse_xshe)
+        for s in raw_syms.unique()
+    }
+    tickers = raw_syms.map(sym_map)
+    valid_map = {v: bool(validator(v)) for v in set(sym_map.values())}
+    return tickers, tickers.map(valid_map).fillna(False)
+
+
+def _float_col(df: pd.DataFrame, candidates: tuple[str, ...]) -> pd.Series:
+    for col in candidates:
+        if col in df.columns:
+            return pd.to_numeric(df[col], errors="coerce").astype("float64")
+    return pd.Series(np.nan, index=df.index, dtype="float64")
+
+
+def _str_col(
+    df: pd.DataFrame,
+    candidates: tuple[str, ...],
+    default: str | None = None,
+) -> pd.Series:
+    for col in candidates:
+        if col in df.columns:
+            cleaned = _clean_nullable_str(df[col])
+            if default is not None:
+                return cleaned.fillna(default)
+            return cleaned
+    if default is not None:
+        return pd.Series(default, index=df.index, dtype="object")
+    return pd.Series(None, index=df.index, dtype="object")
+
+
+def _date_col(df: pd.DataFrame, candidates: tuple[str, ...]) -> pd.Series:
+    for col in candidates:
+        if col in df.columns:
+            return _safe_date_series(df[col])
+    return pd.Series(pd.NaT, index=df.index, dtype="object")
+
+
+def _normalize_pit_statement(
+    raw_df: pd.DataFrame,
+    *,
+    columns: list[str],
+    field_map: dict[str, tuple[str, ...]],
+) -> pd.DataFrame:
+    if raw_df.empty:
+        return pd.DataFrame(columns=columns)
+    tickers, mask = _extract_valid_tickers(
+        raw_df, ("symbol", "ts_code", "SECUCODE", "code")
+    )
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["report_date"] = _date_col(df, ("report_date", "REPORT_DATE"))
+    out["ann_date"] = _date_col(df, ("notice_date", "NOTICE_DATE", "ann_date"))
+    out["f_ann_date"] = _date_col(df, ("NOTICE_DATE_1", "f_ann_date"))
+    out["statement_type"] = _str_col(df, ("REPORT_TYPE", "statement_type"), default="1")
+    out["comp_type"] = _str_col(df, ("ORG_TYPE", "comp_type"))
+    for target_col, src_candidates in field_map.items():
+        out[target_col] = _float_col(df, src_candidates)
+
+    out = out[out["report_date"].notna() & out["ann_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=columns)
+    pk = ["ticker", "report_date", "ann_date", "statement_type"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[columns].reset_index(drop=True)
+
+
+_INCOME_FIELD_MAP: dict[str, tuple[str, ...]] = {
+    "basic_eps": ("BASIC_EPS", "basic_eps"),
+    "diluted_eps": ("DILUTED_EPS", "diluted_eps"),
+    "total_revenue": ("TOTAL_OPERATE_INCOME", "total_revenue"),
+    "revenue": ("OPERATE_INCOME", "revenue"),
+    "total_cogs": ("TOTAL_OPERATE_COST", "total_cogs"),
+    "operate_profit": ("OPERATE_PROFIT", "operate_profit"),
+    "total_profit": ("TOTAL_PROFIT", "total_profit"),
+    "net_profit": ("NETPROFIT", "net_profit"),
+    "net_profit_attr_p": ("PARENT_NETPROFIT", "net_profit_attr_p"),
+    "net_profit_dedt": ("DEDUCT_PARENT_NETPROFIT", "net_profit_dedt"),
+    "rd_exp": ("RESEARCH_EXPENSE", "ME_RESEARCH_EXPENSE", "rd_exp"),
+    "ebit": ("EBIT", "ebit"),
+    "ebitda": ("EBITDA", "ebitda"),
+}
+
+_BALANCE_FIELD_MAP: dict[str, tuple[str, ...]] = {
+    "total_assets": ("TOTAL_ASSETS", "total_assets"),
+    "total_cur_assets": ("TOTAL_CURRENT_ASSETS", "total_cur_assets"),
+    "total_nca": ("TOTAL_NONCURRENT_ASSETS", "total_nca"),
+    "money_cap": ("MONETARYFUNDS", "CASH_DEPOSIT_PBC", "money_cap"),
+    "accounts_receiv": ("ACCOUNTS_RECE", "RECEIVABLES", "accounts_receiv"),
+    "inventories": ("INVENTORY", "inventories"),
+    "total_liab": ("TOTAL_LIABILITIES", "total_liab"),
+    "total_cur_liab": ("TOTAL_CURRENT_LIAB", "total_cur_liab"),
+    "total_ncl": ("TOTAL_NONCURRENT_LIAB", "total_ncl"),
+    "total_hldr_eqy_exc_min_int": (
+        "TOTAL_PARENT_EQUITY",
+        "total_hldr_eqy_exc_min_int",
+    ),
+    "total_hldr_eqy_inc_min_int": ("TOTAL_EQUITY", "total_hldr_eqy_inc_min_int"),
+    "total_share": ("SHARE_CAPITAL", "total_share"),
+}
+
+_CASHFLOW_FIELD_MAP: dict[str, tuple[str, ...]] = {
+    "n_cashflow_act": ("NETCASH_OPERATE", "n_cashflow_act"),
+    "n_cashflow_inv_act": ("NETCASH_INVEST", "n_cashflow_inv_act"),
+    "n_cash_flows_fnc_act": ("NETCASH_FINANCE", "n_cash_flows_fnc_act"),
+    "c_fr_sale_sg": ("SALES_SERVICES", "c_fr_sale_sg"),
+    "c_paid_to_for_empl": ("PAY_STAFF_CASH", "c_paid_to_for_empl"),
+    "c_pay_acq_const_fiolta": ("CONSTRUCT_LONG_ASSET", "c_pay_acq_const_fiolta"),
+    "free_cashflow": ("FREE_CASHFLOW", "free_cashflow"),
+    "n_incr_cash_cash_equ": ("CCE_ADD", "n_incr_cash_cash_equ"),
+}
+
+
+def _normalize_fundamental_indicator(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "report_date",
+        "ann_date",
+        "roe",
+        "roe_waa",
+        "roe_dt",
+        "roa",
+        "roic",
+        "grossprofit_margin",
+        "netprofit_margin",
+        "debt_to_assets",
+        "current_ratio",
+        "quick_ratio",
+        "assets_turn",
+        "netprofit_yoy",
+        "or_yoy",
+        "audit_result",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(
+        raw_df, ("SECUCODE", "symbol", "ts_code", "code")
+    )
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["report_date"] = _date_col(df, ("REPORT_DATE", "report_date"))
+    out["ann_date"] = _date_col(df, ("NOTICE_DATE", "notice_date", "ann_date"))
+    out["roe"] = _float_col(df, ("ROEJQ", "ROE", "roe"))
+    out["roe_waa"] = _float_col(df, ("ROEJQ", "roe_waa"))
+    out["roe_dt"] = _float_col(df, ("ROEKCJQ", "roe_dt"))
+    out["roa"] = _float_col(df, ("ZZCJLL", "ROA", "roa"))
+    out["roic"] = _float_col(df, ("ROIC", "roic"))
+    out["grossprofit_margin"] = _float_col(df, ("XSMLL", "grossprofit_margin"))
+    out["netprofit_margin"] = _float_col(df, ("XSJLL", "netprofit_margin"))
+    out["debt_to_assets"] = _float_col(df, ("ZCFZL", "debt_to_assets"))
+    out["current_ratio"] = _float_col(df, ("LD", "current_ratio"))
+    out["quick_ratio"] = _float_col(df, ("SD", "GUARD_SPEED_RATIO", "quick_ratio"))
+    out["assets_turn"] = _float_col(df, ("TOAZZL", "assets_turn"))
+    out["netprofit_yoy"] = _float_col(df, ("PARENTNETPROFITTZ", "netprofit_yoy"))
+    out["or_yoy"] = _float_col(df, ("TOTALOPERATEREVETZ", "or_yoy"))
+    out["audit_result"] = _str_col(df, ("OPINION_TYPE", "audit_result"))
+    out = out[out["report_date"].notna() & out["ann_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "report_date", "ann_date"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_fundamental_segment(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "report_date",
+        "ann_date",
+        "segment_type",
+        "segment_name",
+        "bz_sales",
+        "bz_profit",
+        "bz_cost",
+        "sales_ratio",
+        "gross_margin",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("symbol", "ts_code", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["report_date"] = _date_col(df, ("report_date", "REPORT_DATE"))
+    out["ann_date"] = _date_col(df, ("ann_date", "notice_date"))
+    out["segment_type"] = _str_col(
+        df, ("category_type", "segment_type"), default="UNKNOWN"
+    )
+    out["segment_name"] = _str_col(
+        df, ("main_business_composition", "segment_name"), default="UNKNOWN"
+    )
+    out["bz_sales"] = _float_col(df, ("operating_revenue", "bz_sales"))
+    out["bz_profit"] = _float_col(df, ("operating_profit", "bz_profit"))
+    out["bz_cost"] = _float_col(df, ("operating_cost", "bz_cost"))
+    out["sales_ratio"] = _float_col(df, ("revenue_ratio", "sales_ratio"))
+    out["gross_margin"] = _float_col(df, ("gross_margin",))
+    out = out[out["report_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "report_date", "segment_type", "segment_name"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_fundamental_consensus(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "trade_date",
+        "visible_from",
+        "eps_fy0",
+        "eps_fy1",
+        "eps_fy2",
+        "eps_fwd12m",
+        "eps_fy1_n",
+        "eps_fy1_std",
+        "eps_fy1_up_3m",
+        "eps_fy1_down_3m",
+        "rating_score",
+        "tp_median",
+        "quality_flag",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(
+        raw_df, ("symbol", "stock_code", "ts_code", "code")
+    )
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["trade_date"] = _date_col(df, ("trade_date", "date"))
+    out["visible_from"] = _date_col(df, ("visible_from", "latest_report_date"))
+    for c in (
+        "eps_fy0",
+        "eps_fy1",
+        "eps_fy2",
+        "eps_fwd12m",
+        "eps_fy1_n",
+        "eps_fy1_std",
+        "eps_fy1_up_3m",
+        "eps_fy1_down_3m",
+        "rating_score",
+        "tp_median",
+    ):
+        out[c] = _float_col(df, (c,))
+    out["quality_flag"] = np.int64(0)
+    out = out[out["trade_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "trade_date"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_restricted_release(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "ann_date",
+        "float_date",
+        "holder_name",
+        "float_share",
+        "float_ratio",
+        "share_type",
+        "is_announced",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("ts_code", "symbol", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["ann_date"] = _date_col(df, ("ann_date",))
+    out["float_date"] = _date_col(df, ("float_date", "unlock_date"))
+    out["holder_name"] = _str_col(df, ("holder_name", "name"), default="UNKNOWN")
+    out["float_share"] = (
+        _float_col(df, ("float_share", "unlock_quantity")).fillna(0.0).clip(lower=0.0)
+    )
+    out["float_ratio"] = _float_col(
+        df, ("float_ratio", "pre_unlock_market_cap_ratio")
+    ).clip(lower=0.0)
+    out["share_type"] = _str_col(
+        df, ("share_type", "restricted_share_type"), default="UNKNOWN"
+    )
+    out["is_announced"] = out["ann_date"].notna().astype(bool)
+    out = out[out["float_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "float_date", "holder_name", "share_type"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_repurchase(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "ann_date",
+        "end_date",
+        "proc",
+        "exp_date",
+        "vol",
+        "amount",
+        "high_limit",
+        "low_limit",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("ts_code", "symbol", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["ann_date"] = _date_col(df, ("ann_date",))
+    out["end_date"] = _date_col(df, ("end_date",))
+    out["proc"] = _str_col(df, ("proc",), default="UNKNOWN")
+    out["exp_date"] = _date_col(df, ("exp_date",))
+    for c in ("vol", "amount", "high_limit", "low_limit"):
+        out[c] = _float_col(df, (c,)).clip(lower=0.0)
+    out = out[out["ann_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "ann_date", "proc"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_holder_trade(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "ann_date",
+        "holder_name",
+        "holder_type",
+        "in_de",
+        "change_vol",
+        "change_ratio",
+        "after_share",
+        "avg_price",
+        "begin_date",
+        "close_date",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("ts_code", "symbol", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["ann_date"] = _date_col(df, ("ann_date",))
+    out["holder_name"] = _str_col(df, ("holder_name",), default="UNKNOWN")
+    out["holder_type"] = _str_col(df, ("holder_type",))
+    raw_inde = _str_col(df, ("in_de",), default="IN").astype(str).str.upper()
+    out["in_de"] = np.where(raw_inde.str.contains("DE|减"), "DE", "IN")
+    for c in ("change_vol", "change_ratio", "after_share", "avg_price"):
+        out[c] = _float_col(df, (c,)).clip(lower=0.0)
+    out["begin_date"] = _date_col(df, ("begin_date",))
+    out["close_date"] = _date_col(df, ("close_date",))
+    out = out[out["ann_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "ann_date", "holder_name", "in_de"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_pledge(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "ann_date",
+        "holder_name",
+        "pledge_amount",
+        "start_date",
+        "end_date",
+        "is_release",
+        "pledge_ratio",
+        "freeze_type",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("symbol", "ts_code", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["ann_date"] = _date_col(df, ("ann_date",))
+    out["holder_name"] = _str_col(df, ("holder_name",), default="UNKNOWN")
+    out["pledge_amount"] = _float_col(df, ("pledge_amount", "pledge_shares")).clip(
+        lower=0.0
+    )
+    out["start_date"] = _date_col(df, ("start_date", "begin_date"))
+    out["end_date"] = _date_col(df, ("end_date",))
+    rel_col = (
+        df["is_release"]
+        if "is_release" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    out["is_release"] = rel_col.fillna(False).astype(bool)
+    out["pledge_ratio"] = _float_col(df, ("pledge_ratio",)).clip(lower=0.0)
+    out["freeze_type"] = _str_col(df, ("freeze_type",))
+    out = out[out["ann_date"].notna() & out["start_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "ann_date", "holder_name", "start_date"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_auction(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "trade_date",
+        "auction_session",
+        "price",
+        "pre_close",
+        "pct_chg",
+        "volume",
+        "amount",
+        "turnover_rate",
+        "volume_ratio",
+        "quality_flag",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("symbol", "ts_code", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["trade_date"] = _date_col(df, ("trade_date", "date"))
+    out["auction_session"] = _str_col(df, ("auction_session",), default="open")
+    out["price"] = _float_col(df, ("auction_price", "price"))
+    out["pre_close"] = _float_col(df, ("pre_close",))
+    out["pct_chg"] = _float_col(df, ("auction_change", "pct_chg"))
+    out["volume"] = (
+        _float_col(df, ("auction_volume", "volume"))
+        .fillna(0.0)
+        .clip(lower=0.0)
+        .round()
+        .astype("int64")
+    )
+    out["amount"] = (
+        _float_col(df, ("auction_amount", "amount")).fillna(0.0).clip(lower=0.0)
+    )
+    out["turnover_rate"] = _float_col(
+        df, ("auction_turnover_rate", "turnover_rate")
+    ).clip(lower=0.0)
+    out["volume_ratio"] = _float_col(
+        df, ("call_auction_vol_ratio", "volume_ratio")
+    ).clip(lower=0.0)
+    out["quality_flag"] = np.int64(0)
+    out = out[
+        out["trade_date"].notna() & out["price"].notna() & (out["price"] > 0)
+    ].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "trade_date", "auction_session"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_limit_pool(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "trade_date",
+        "pool_type",
+        "first_time",
+        "last_time",
+        "open_times",
+        "streak_days",
+        "seal_amount",
+        "theme",
+        "quality_flag",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("symbol", "ts_code", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["trade_date"] = _date_col(df, ("trade_date", "date"))
+    if "pool_type" in df.columns:
+        out["pool_type"] = _str_col(df, ("pool_type",), default="up")
+    else:
+        has_down = (
+            _clean_nullable_str(df["limit_down_time"]).notna()
+            if "limit_down_time" in df.columns
+            else pd.Series(False, index=df.index)
+        )
+        has_up = (
+            _clean_nullable_str(df["limit_up_time"]).notna()
+            if "limit_up_time" in df.columns
+            else pd.Series(False, index=df.index)
+        )
+        out["pool_type"] = np.where(
+            has_down & ~has_up, "down", np.where(has_up, "up", "break")
+        )
+    out["first_time"] = _str_col(
+        df, ("board_start_time", "limit_up_time", "first_time")
+    )
+    out["last_time"] = _str_col(df, ("last_limit_up_time", "last_time"))
+    out["open_times"] = _float_col(df, ("open_times",)).clip(lower=0.0)
+    out["streak_days"] = _float_col(df, ("limit_up_streak", "streak_days")).clip(
+        lower=0.0
+    )
+    out["seal_amount"] = _float_col(
+        df, ("max_blocked_orders", "limit_up_buy_amount", "seal_amount")
+    ).clip(lower=0.0)
+    out["theme"] = _str_col(df, ("sector", "tag", "theme"))
+    out["quality_flag"] = np.int64(0)
+    out = out[out["trade_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "trade_date", "pool_type"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_chips_perf(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "trade_date",
+        "his_low",
+        "his_high",
+        "cost_5pct",
+        "cost_15pct",
+        "cost_50pct",
+        "cost_85pct",
+        "cost_95pct",
+        "weight_avg",
+        "winner_rate",
+        "quality_flag",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(raw_df, ("ts_code", "symbol", "code"))
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["trade_date"] = _date_col(df, ("trade_date", "date"))
+    for c in (
+        "his_low",
+        "his_high",
+        "cost_5pct",
+        "cost_15pct",
+        "cost_50pct",
+        "cost_85pct",
+        "cost_95pct",
+        "weight_avg",
+    ):
+        s = _float_col(df, (c,))
+        out[c] = s.where(s > 0)
+    out["winner_rate"] = _float_col(df, ("winner_rate",)).clip(lower=0.0)
+    out["quality_flag"] = np.int64(0)
+    out = out[out["trade_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "trade_date"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_etf_fundamental(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "trade_date",
+        "unit_nav",
+        "accum_nav",
+        "nav_adj_factor",
+        "iopv",
+        "total_shares",
+        "total_nav",
+        "quality_flag",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    df = raw_df.copy()
+    if "ticker" not in df.columns:
+        ex = (
+            df["exchange"]
+            .astype(str)
+            .str.upper()
+            .map({"SSE": ".SH", "SZSE": ".SZ"})
+            .fillna("")
+            if "exchange" in df.columns
+            else pd.Series("", index=df.index)
+        )
+        code_col = next(
+            (c for c in ("code", "symbol", "ts_code") if c in df.columns), None
+        )
+        if code_col is None:
+            return pd.DataFrame(columns=cols)
+        raw_code = df[code_col].astype(str).str.strip()
+        df["ticker"] = np.where(
+            raw_code.str.contains(".", regex=False),
+            raw_code.map(lambda s: _normalize_qdc_ticker(s, fix_bse_xshe=False)),
+            raw_code + ex,
+        )
+    mask = df["ticker"].astype(str).map(validate_etf_ticker)
+    df = df[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = df["ticker"].values
+    out["trade_date"] = _date_col(df, ("trade_date", "date"))
+    for c in ("unit_nav", "accum_nav", "nav_adj_factor", "iopv"):
+        out[c] = _float_col(df, (c,))
+    shares = _float_col(df, ("total_shares", "shares")).clip(lower=0.0)
+    out["total_shares"] = shares
+    if "total_nav" in df.columns:
+        out["total_nav"] = _float_col(df, ("total_nav",)).clip(lower=0.0)
+    elif "close" in df.columns:
+        close_px = _float_col(df, ("close",))
+        out["total_nav"] = (shares * close_px).where(close_px > 0)
+    else:
+        out["total_nav"] = np.nan
+    out["quality_flag"] = np.int64(0)
+    out = out[out["trade_date"].notna()].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "trade_date"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
+def _normalize_etf_minute(raw_df: pd.DataFrame) -> pd.DataFrame:
+    if raw_df.empty:
+        return _coerce_and_finalize_minute_bars(pd.DataFrame())
+    df = raw_df.copy()
+    if "ts" in df.columns:
+        df["datetime"] = _ms_to_shanghai_datetime(df["ts"])
+        df["trade_date"] = _ms_to_shanghai_date(df["ts"])
+        df = df.drop(columns=[c for c in ("ts", "trade_day", "d") if c in df.columns])
+    tickers, mask = _extract_valid_tickers(
+        df,
+        ("symbol", "ts_code", "code", "ticker"),
+        validator=validate_etf_ticker,
+        fix_bse_xshe=False,
+    )
+    df = df.loc[mask].copy()
+    df["ticker"] = tickers.loc[mask].values
+    df = df.drop(columns=[c for c in ("symbol", "ts_code", "code") if c in df.columns])
+    return _coerce_and_finalize_minute_bars(df)
+
+
+def _normalize_etf_tick(raw_df: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "ticker",
+        "trade_date",
+        "datetime",
+        "seq",
+        "price",
+        "volume",
+        "amount",
+        "bs_flag",
+        "quality_flag",
+    ]
+    if raw_df.empty:
+        return pd.DataFrame(columns=cols)
+    tickers, mask = _extract_valid_tickers(
+        raw_df,
+        ("code", "symbol", "ts_code", "ticker"),
+        validator=validate_etf_ticker,
+        fix_bse_xshe=False,
+    )
+    df = raw_df.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(index=df.index)
+    out["ticker"] = tickers.loc[mask].values
+    out["trade_date"] = _date_col(df, ("trade_date", "date"))
+    if "datetime" in df.columns:
+        out["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
+    elif "t" in df.columns:
+        dt_str = out["trade_date"].astype(str) + " " + df["t"].astype(str).str.strip()
+        out["datetime"] = pd.to_datetime(dt_str, errors="coerce")
+    else:
+        out["datetime"] = pd.NaT
+    out["seq"] = pd.to_numeric(df.get("seq"), errors="coerce").fillna(0).astype("int64")
+    out["price"] = _float_col(df, ("price",))
+    out["volume"] = (
+        pd.to_numeric(df.get("volume"), errors="coerce")
+        .fillna(0)
+        .clip(lower=0)
+        .astype("int64")
+    )
+    if "amount" in df.columns:
+        out["amount"] = _float_col(df, ("amount",)).fillna(0.0).clip(lower=0.0)
+    else:
+        out["amount"] = (out["price"] * out["volume"]).fillna(0.0).clip(lower=0.0)
+    bs_raw = df["bs"] if "bs" in df.columns else df.get("bs_flag", "N")
+    bs_s = pd.Series(bs_raw, index=df.index)
+    if pd.api.types.is_numeric_dtype(bs_s):
+        out["bs_flag"] = bs_s.map({1: "B", 2: "S", -1: "S", 0: "N"}).fillna("N")
+    else:
+        out["bs_flag"] = (
+            bs_s.astype(str)
+            .str.upper()
+            .where(bs_s.astype(str).str.upper().isin(["B", "S", "N", "A"]), "N")
+        )
+    out["quality_flag"] = np.int64(0)
+    out = out[
+        out["trade_date"].notna() & out["datetime"].notna() & (out["price"] > 0)
+    ].copy()
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+    pk = ["ticker", "trade_date", "seq"]
+    out = out.sort_values(pk, kind="mergesort").drop_duplicates(subset=pk, keep="last")
+    return out[cols].reset_index(drop=True)
+
+
 def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
     """将 QDC 原始数据转换为平台规范表格式。"""
     if dataset not in _SUPPORTED_DATASETS:
@@ -853,10 +1611,108 @@ def normalize(dataset: str, raw_df: pd.DataFrame) -> pd.DataFrame:
         return _normalize_stock_minute(raw_df)
     if dataset == "fundamental":
         return _normalize_fundamental(raw_df)
+    if dataset == "fundamental_income":
+        return _normalize_pit_statement(
+            raw_df,
+            columns=[
+                "ticker",
+                "report_date",
+                "ann_date",
+                "f_ann_date",
+                "statement_type",
+                "comp_type",
+                "basic_eps",
+                "diluted_eps",
+                "total_revenue",
+                "revenue",
+                "total_cogs",
+                "operate_profit",
+                "total_profit",
+                "net_profit",
+                "net_profit_attr_p",
+                "net_profit_dedt",
+                "rd_exp",
+                "ebit",
+                "ebitda",
+            ],
+            field_map=_INCOME_FIELD_MAP,
+        )
+    if dataset == "fundamental_balance":
+        return _normalize_pit_statement(
+            raw_df,
+            columns=[
+                "ticker",
+                "report_date",
+                "ann_date",
+                "f_ann_date",
+                "statement_type",
+                "comp_type",
+                "total_assets",
+                "total_cur_assets",
+                "total_nca",
+                "money_cap",
+                "accounts_receiv",
+                "inventories",
+                "total_liab",
+                "total_cur_liab",
+                "total_ncl",
+                "total_hldr_eqy_exc_min_int",
+                "total_hldr_eqy_inc_min_int",
+                "total_share",
+            ],
+            field_map=_BALANCE_FIELD_MAP,
+        )
+    if dataset == "fundamental_cashflow":
+        return _normalize_pit_statement(
+            raw_df,
+            columns=[
+                "ticker",
+                "report_date",
+                "ann_date",
+                "f_ann_date",
+                "statement_type",
+                "comp_type",
+                "n_cashflow_act",
+                "n_cashflow_inv_act",
+                "n_cash_flows_fnc_act",
+                "c_fr_sale_sg",
+                "c_paid_to_for_empl",
+                "c_pay_acq_const_fiolta",
+                "free_cashflow",
+                "n_incr_cash_cash_equ",
+            ],
+            field_map=_CASHFLOW_FIELD_MAP,
+        )
+    if dataset == "fundamental_indicator":
+        return _normalize_fundamental_indicator(raw_df)
+    if dataset == "fundamental_segment":
+        return _normalize_fundamental_segment(raw_df)
+    if dataset == "fundamental_consensus":
+        return _normalize_fundamental_consensus(raw_df)
     if dataset == "daily_status":
         return _normalize_daily_status(raw_df)
     if dataset == "corporate_actions":
         return _normalize_corporate_actions(raw_df)
+    if dataset == "restricted_release":
+        return _normalize_restricted_release(raw_df)
+    if dataset == "repurchase":
+        return _normalize_repurchase(raw_df)
+    if dataset == "holder_trade":
+        return _normalize_holder_trade(raw_df)
+    if dataset == "pledge":
+        return _normalize_pledge(raw_df)
+    if dataset == "auction":
+        return _normalize_auction(raw_df)
+    if dataset == "limit_pool":
+        return _normalize_limit_pool(raw_df)
+    if dataset == "chips_perf":
+        return _normalize_chips_perf(raw_df)
+    if dataset == "etf_fundamental":
+        return _normalize_etf_fundamental(raw_df)
+    if dataset == "etf_minute":
+        return _normalize_etf_minute(raw_df)
+    if dataset == "etf_tick":
+        return _normalize_etf_tick(raw_df)
     if dataset == "industry":
         return _normalize_industry(raw_df)
     if dataset == "index_weights":
