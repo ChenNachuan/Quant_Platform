@@ -15,7 +15,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from data.dqc.report import build_reference_overrides
+from data.dqc.report import build_reference_overrides, load_detail
 from data.dqc.severity import DQCBatchReject
 from data.ingestion import (
     cross_check_path,
@@ -247,6 +247,30 @@ class TestIngestOrchestrator:
         assert outcome.status == "success"
         landed = pd.read_parquet(outcome.asset_path)
         assert landed["adjfactor"].iloc[0] == pytest.approx(1.88)
+
+    def test_unavailable_stock_daily_override_reaches_dqc_and_asset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An optional QDC adjfactor fetch must not bypass the DQC pipeline."""
+        _seed_reference_data(tmp_path, [TRADE_DATE])
+        adapters = {
+            "straightflush": _dummy_adapter("straightflush", _straightflush_raw_stock),
+            "qdc": _dummy_adapter("qdc", RuntimeError("QDC unavailable")),
+        }
+        monkeypatch.setattr("data.adapters.get_adapter", lambda src: adapters[src])
+
+        outcome = ingest_table(
+            "cn_stock_bars_daily",
+            TRADE_DATE,
+            cross_check=False,
+            data_root=tmp_path,
+        )
+
+        assert outcome.status == "success"
+        assert outcome.asset_path is not None and outcome.asset_path.exists()
+        detail = load_detail(tmp_path)
+        assert not detail.empty
+        assert set(detail["table"]) == {"cn_stock_bars_daily"}
 
     def test_stock_daily_gap_fills_delisted_and_falls_back_to_qdc_adj_factor(
         self, tmp_path: Path

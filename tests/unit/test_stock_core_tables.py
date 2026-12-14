@@ -527,7 +527,7 @@ class TestFundamentalAndDailyStatus:
 
 
 class TestMinuteBarsC03AndIngestion:
-    def test_c03_accepts_240_and_241_and_rejects_239(self):
+    def test_c03_accepts_240_241_242_and_rejects_outside_range(self):
         t0 = datetime(2026, 11, 13, 9, 30)
         df_240 = pd.DataFrame(
             {
@@ -543,19 +543,36 @@ class TestMinuteBarsC03AndIngestion:
                 "datetime": [t0 + timedelta(minutes=i) for i in range(241)],
             }
         )
+        df_242_bj = pd.DataFrame(
+            {
+                "ticker": ["920000.BJ"] * 242,
+                "trade_date": [TRADE_DAY] * 242,
+                "datetime": [t0 + timedelta(minutes=i) for i in range(242)],
+            }
+        )
         df_239 = df_240.iloc[:239].copy()
+        df_243 = pd.concat([df_242_bj, df_242_bj.iloc[:1]], ignore_index=True)
 
         assert (
-            bool(check_minute_bar_count(df_240, expected_bars=[240, 241]).iloc[0])
+            bool(check_minute_bar_count(df_240, expected_bars=[240, 241, 242]).iloc[0])
             is False
         )
         assert (
-            bool(check_minute_bar_count(df_241, expected_bars=[240, 241]).iloc[0])
+            bool(check_minute_bar_count(df_241, expected_bars=[240, 241, 242]).iloc[0])
             is False
         )
         assert (
-            bool(check_minute_bar_count(df_239, expected_bars=[240, 241]).iloc[0])
+            bool(
+                check_minute_bar_count(df_242_bj, expected_bars=[240, 241, 242]).iloc[0]
+            )
+            is False
+        )
+        assert (
+            bool(check_minute_bar_count(df_239, expected_bars=[240, 241, 242]).iloc[0])
             is True
+        )
+        assert bool(
+            check_minute_bar_count(df_243, expected_bars=[240, 241, 242]).iloc[0]
         )
         # 标量 int 保持向后兼容
         assert bool(check_minute_bar_count(df_240, expected_bars=240).iloc[0]) is False

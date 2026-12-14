@@ -1986,16 +1986,17 @@ def _apply_field_overrides(
             ov_raw, _ = _obtain_raw(
                 ov_src, canonical, trade_date, data_root=data_root, from_raw=from_raw
             )
-        except FileNotFoundError:
+        except Exception as exc:  # noqa: BLE001 - field overrides are optional enrichment
+            logger.warning(
+                "field_override source %r unavailable for %s %s; keeping primary %r fields %s: %s",
+                ov_src,
+                canonical,
+                trade_date,
+                primary_src,
+                fields,
+                exc,
+            )
             if not is_stock_qdc_adj:
-                logger.warning(
-                    "field_override source %r raw missing for %s %s; keeping primary %r fields %s",
-                    ov_src,
-                    canonical,
-                    trade_date,
-                    primary_src,
-                    fields,
-                )
                 continue
 
         need_local_adj_mask = pd.Series(True, index=out.index, dtype=bool)
