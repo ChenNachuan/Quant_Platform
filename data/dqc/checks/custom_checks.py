@@ -121,9 +121,9 @@ def check_row_count_vs_universe(
 
 
 def check_minute_bar_count(
-    df: pd.DataFrame, expected_bars: int | Sequence[int] = (240, 241), **_
+    df: pd.DataFrame, expected_bars: int | Sequence[int] = (240, 241, 242), **_
 ) -> pd.Series:
-    """C03：每只标的每日分钟线根数须属于 *expected_bars*（默认 (240, 241)）。"""
+    """C03：每只标的每日分钟线根数须属于 *expected_bars*（默认含北交所 242 根）。"""
     counts = df.groupby(["ticker", _date_col(df) or "trade_date"]).size()
     if isinstance(expected_bars, (list, tuple, set, frozenset)):
         allowed = {int(v) for v in expected_bars}

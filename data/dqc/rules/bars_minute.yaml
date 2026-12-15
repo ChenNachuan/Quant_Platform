@@ -10,11 +10,11 @@ rules:
     type: custom_check
     function: "checks.custom_checks.check_minute_bar_count"
     params:
-      expected_bars: [240, 241]
+      expected_bars: [240, 241, 242]
     applicability: [minute]
-    threshold: "240 or 241 bars per ticker per day (A-shares) / per contract spec"
+    threshold: "240, 241, or 242 bars per ticker per day (A-shares; 242 for BSE) / per contract spec"
     threshold_source: fixed
-    boundary: "in [240, 241]: 240 or 241 PASSES; 239 or 242 FAILS"
+    boundary: "in [240, 241, 242]: 240, 241, or 242 PASSES; 239 or 243 FAILS"
     description: "Minute bar count per ticker per day"
 
   - id: C04
