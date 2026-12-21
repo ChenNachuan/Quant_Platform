@@ -18,17 +18,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-# 与 Quant_cpp/libs/orderflow_engine/include/orderflow_engine/types.h 严格对齐
-EVENT_ADD: int = 1
-EVENT_CANCEL: int = 2
-EVENT_EXECUTE: int = 3
-EVENT_MODIFY: int = 4
-
-SIDE_BUY: int = 1
-SIDE_SELL: int = -1
-SIDE_UNKNOWN: int = 0
-
-NS_PER_MS: int = 1_000_000
+from data.orderflow_constants import (
+    EVENT_ADD,
+    EVENT_CANCEL,
+    EVENT_EXECUTE,
+    NS_PER_MS,
+    SIDE_BUY,
+    SIDE_SELL,
+    SIDE_UNKNOWN,
+)
 
 # 配置化市场规则（多资产扩展口子）
 MARKET_CONFIG: dict[str, dict[str, Any]] = {

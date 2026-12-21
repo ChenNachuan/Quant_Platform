@@ -5,14 +5,15 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from data.orderflow_constants import (
+    AFTERNOON_END_MS as _AFTERNOON_END,
+    AFTERNOON_START_MS as _AFTERNOON_START,
+    EVENT_EXECUTE,
+    MORNING_END_MS as _MORNING_END,
+    MORNING_START_MS as _MORNING_START,
+    NS_PER_MS as _MILLISECOND_NS,
+)
 from research.factor.interface import Factor
-
-
-_MILLISECOND_NS = 1_000_000
-_MORNING_START = 93_000_000
-_MORNING_END = 113_000_000
-_AFTERNOON_START = 130_000_000
-_AFTERNOON_END = 145_700_000
 
 
 def _empty(name: str) -> pd.DataFrame:
@@ -116,7 +117,7 @@ class TradeImbalance(Factor):
         work = _with_date(events)
         groups = work[["date", "ticker"]].drop_duplicates()
         execution = work.loc[
-            pd.to_numeric(work["event_type"], errors="coerce").eq(3)
+            pd.to_numeric(work["event_type"], errors="coerce").eq(EVENT_EXECUTE)
         ].copy()
         if execution.empty:
             groups[self.name] = np.nan

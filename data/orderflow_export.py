@@ -13,39 +13,9 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-# 与 Quant_cpp/libs/orderflow_engine/benchmarks/event_source.h::BinaryEventRecord 严格 48 字节对齐
-BINARY_EVENT_DTYPE = np.dtype(
-    [
-        ("timestamp", "<u8"),
-        ("seq", "<u8"),
-        ("order_id", "<u8"),
-        ("price", "<i8"),
-        ("volume", "<i8"),
-        ("type", "u1"),
-        ("side", "i1"),
-        ("reserved", "V6"),
-    ]
-)
-assert BINARY_EVENT_DTYPE.itemsize == 48
+from data.orderflow_constants import BINARY_EVENT_DTYPE, PY_EVENT_DTYPE
 
-# 与 Quant_cpp/python/bind.cpp::PYBIND11_NUMPY_DTYPE(ofe::Event, ...) 严格 48 字节对齐（无显式 reserved 字段）
-PY_EVENT_DTYPE = np.dtype(
-    [
-        ("timestamp", "<u8"),
-        ("seq", "<u8"),
-        ("order_id", "<u8"),
-        ("price", "<i8"),
-        ("volume", "<i8"),
-        ("type", "u1"),
-        ("side", "i1"),
-    ],
-    align=True,
-)
-assert PY_EVENT_DTYPE.itemsize == 48
-
-_DEFAULT_QUANT_CPP_PY = Path(
-    "/Users/nachuan/Documents/Quant_cpp/build/python-release/python"
-)
+from core.config import get_quant_cpp_python_dir
 
 
 def import_orderflow_engine():
@@ -55,11 +25,9 @@ def import_orderflow_engine():
 
         return oe
     except ImportError:
-        if (
-            _DEFAULT_QUANT_CPP_PY.exists()
-            and str(_DEFAULT_QUANT_CPP_PY) not in sys.path
-        ):
-            sys.path.insert(0, str(_DEFAULT_QUANT_CPP_PY))
+        py_dir = get_quant_cpp_python_dir()
+        if py_dir.exists() and str(py_dir) not in sys.path:
+            sys.path.insert(0, str(py_dir))
         import orderflow_engine as oe  # type: ignore[import-not-found]
 
         return oe

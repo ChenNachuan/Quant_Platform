@@ -28,6 +28,15 @@ from factor_library.stock.daily_pv import (
     Volatility20D,
     VolumeRatio,
 )
+from factor_library.stock.extended_families import (
+    EXTENDED_FAMILY_FACTOR_NAMES,
+    AccrualsRatio,
+    ConsensusEpsChg,
+    MarginBalanceChg,
+    NetProfitYoY,
+    NorthboundHoldChg,
+    RevenueYoY,
+)
 from factor_library.stock.fundamental import BP, EP, LnMarketCap, ROE
 from factor_library.stock.intraday import (
     AmihudIntraday,
@@ -62,6 +71,7 @@ from factor_library.stock.orderflow_microstructure import (
 
 __all__ = [
     "AMQI_SLOW_FACTOR_NAMES",
+    "AccrualsRatio",
     "AmihudDaily",
     "AmihudIntraday",
     "BP",
@@ -69,10 +79,12 @@ __all__ = [
     "BpChange60d",
     "ClosePosition",
     "CloseVsVwap",
+    "ConsensusEpsChg",
     "Cvar60d",
     "CvIlliq60d",
     "DownsideBeta120d",
     "EP",
+    "EXTENDED_FAMILY_FACTOR_NAMES",
     "EpChange60d",
     "EpLyr",
     "EpTtmLyrDiff",
@@ -97,16 +109,20 @@ __all__ = [
     "LobSlopeDiffMean",
     "LobVwapMidDev",
     "MICROSTRUCTURE_FACTOR_NAMES",
+    "MarginBalanceChg",
     "MaxPrice52wRatio",
     "Momentum12mSkip",
     "Momentum20D",
     "Momentum60D",
     "MonthlyExcessReversal",
+    "NetProfitYoY",
+    "NorthboundHoldChg",
     "OFI",
     "ROE",
     "RealizedSkew",
     "RealizedVol",
     "Reversal5D",
+    "RevenueYoY",
     "SpTtm",
     "TradeImbalance",
     "Turnover20D",

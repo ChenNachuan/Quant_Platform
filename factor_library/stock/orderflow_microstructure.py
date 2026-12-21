@@ -8,20 +8,20 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 
+from data.orderflow_constants import (
+    AFTERNOON_END_MS as _AFTERNOON_END_MS,
+    AFTERNOON_START_MS as _AFTERNOON_START_MS,
+    EVENT_ADD as _EVENT_ADD,
+    EVENT_CANCEL as _EVENT_CANCEL,
+    EVENT_EXECUTE as _EVENT_EXECUTE,
+    MORNING_END_MS as _MORNING_END_MS,
+    MORNING_START_MS as _MORNING_START_MS,
+    NS_PER_MS as _MILLISECOND_NS,
+    SIDE_BUY as _SIDE_BUY,
+    SIDE_SELL as _SIDE_SELL,
+)
 from data.orderflow_export import events_arrays_to_py_array, import_orderflow_engine
 from research.factor.interface import Factor
-
-_MILLISECOND_NS = 1_000_000
-_MORNING_START_MS = 93_000_000
-_MORNING_END_MS = 113_000_000
-_AFTERNOON_START_MS = 130_000_000
-_AFTERNOON_END_MS = 145_700_000
-
-_EVENT_ADD = 1
-_EVENT_CANCEL = 2
-_EVENT_EXECUTE = 3
-_SIDE_BUY = 1
-_SIDE_SELL = -1
 
 # 大单阈值：20 万元 = 200,000 元 * 10,000（定点价格单位为万分之一元）
 _LARGE_ORDER_AMOUNT_FIXED = 2_000_000_000

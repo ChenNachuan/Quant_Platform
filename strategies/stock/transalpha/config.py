@@ -57,6 +57,9 @@ class ExperimentConfig:
     purge_days: int = 2
     decay_half_life: int = 252
     early_stopping_patience: int = 5
+    normalize_target: bool = True
+    buffer_k: int = 150
+    num_trials: int = 1
     lightgbm_params: dict[str, object] = field(
         default_factory=lambda: {
             "n_estimators": 200,

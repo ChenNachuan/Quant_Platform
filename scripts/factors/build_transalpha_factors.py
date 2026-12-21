@@ -66,10 +66,13 @@ _FACTORS_BY_NAME = {
     )
 }
 
-_MORNING_START_NS = 93_000_000 * 1_000_000
-_MORNING_END_NS = 113_000_000 * 1_000_000
-_AFTERNOON_START_NS = 130_000_000 * 1_000_000
-_AFTERNOON_END_NS = 145_700_000 * 1_000_000
+from data.orderflow_constants import (  # noqa: E402
+    AFTERNOON_END_NS as _AFTERNOON_END_NS,
+    AFTERNOON_START_NS as _AFTERNOON_START_NS,
+    EVENT_EXECUTE,
+    MORNING_END_NS as _MORNING_END_NS,
+    MORNING_START_NS as _MORNING_START_NS,
+)
 
 
 def _list_dated_parquets(directory: Path, start: str, end: str) -> list[Path]:
@@ -246,7 +249,7 @@ def compute_orderflow_factors_streaming(
     for path in event_files:
         lf = (
             pl.scan_parquet(path)
-            .filter(pl.col("event_type") == 3)
+            .filter(pl.col("event_type") == EVENT_EXECUTE)
             .filter(
                 (
                     (pl.col("timestamp") >= _MORNING_START_NS)

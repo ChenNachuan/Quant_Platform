@@ -238,6 +238,20 @@ def partition_path(
     )
 
 
+def iter_row_groups(
+    path: str | os.PathLike[str],
+    *,
+    columns: Sequence[str] | None = None,
+) -> Iterator[pd.DataFrame]:
+    """Stream a Parquet file one Row-Group at a time as pandas DataFrames."""
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    cols = list(columns) if columns is not None else None
+    for idx in range(pf.num_row_groups):
+        yield pf.read_row_group(idx, columns=cols).to_pandas()
+
+
 def _write_frame_to_tmp(
     df: pd.DataFrame, tmp: Path, kwargs: dict[str, Any], source_tag: str | None
 ) -> None:

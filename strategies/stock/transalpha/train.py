@@ -12,12 +12,19 @@ import argparse
 from copy import deepcopy
 import logging
 from dataclasses import asdict
+from pathlib import Path
 from typing import Iterable, Literal
 
 import numpy as np
 import pandas as pd
 
-from factor_library.universe import UniverseConfig, UniverseFilter
+from research.backtest_metrics import (
+    deflated_sharpe_ratio,
+    evaluate_buffered_portfolio,
+    evaluate_pure_alpha_ic as evaluate_pure_alpha_ic,
+    evaluate_stratified_ic,
+)
+from research.labeling import forward_open_return, transform_target
 from research.ml.signal import write_experiment
 from research.ml.transalpha import (
     TransAlphaConfig,
@@ -28,38 +35,18 @@ from research.ml.walk_forward import (
     build_walk_forward_folds,
     compute_time_decay_weights,
 )
-from research.post_processor import PostProcessor, neutralize
+from research.panel import preprocess_cross_sectional_features
 from strategies.stock.transalpha.config import ExperimentConfig
 
 logger = logging.getLogger(__name__)
 _KEYS = ["date", "ticker"]
 
 
-def compute_forward_open_return(bars_daily: pd.DataFrame) -> pd.Series:
-    """Return the t+1-open to t+2-open adjusted return, aligned to decision date.
-
-    Sorting occurs on a private copy and results are restored to the caller's
-    original index.  Rows without both future opens are ``NaN`` rather than
-    back-filled, which makes using the final two dates for fitting impossible.
-    """
-    missing = [col for col in (*_KEYS, "open") if col not in bars_daily]
-    if missing:
-        raise ValueError(f"bars_daily is missing columns {missing}")
-    work = bars_daily.copy()
-    work["_order"] = np.arange(len(work))
-    work["date"] = pd.to_datetime(work["date"])
-    work = work.sort_values(["ticker", "date"], kind="mergesort")
-    price = pd.to_numeric(work["open"], errors="coerce")
-    if "adjfactor" in work:
-        price = price * pd.to_numeric(work["adjfactor"], errors="coerce")
-    entry = price.groupby(work["ticker"], sort=False).shift(-1)
-    exit_ = price.groupby(work["ticker"], sort=False).shift(-2)
-    result = (exit_ / entry - 1.0).where(entry.gt(0) & exit_.gt(0))
-    work["_target"] = result
-    ordered = work.sort_values("_order", kind="mergesort").set_index(bars_daily.index)
-    return pd.Series(
-        ordered["_target"].to_numpy(), index=bars_daily.index, name="target"
-    )
+def compute_forward_open_return(
+    bars_daily: pd.DataFrame, *, horizon: int = 1
+) -> pd.Series:
+    """Return the adjusted ``t+1 open -> t+1+horizon open`` return aligned to date ``t``."""
+    return forward_open_return(bars_daily, horizon=horizon)
 
 
 def prune_collinear_features(
@@ -99,93 +86,10 @@ def preprocess_features(
     bars_daily: pd.DataFrame | None = None,
     entity_info: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Apply the stock universe and per-date clean → fill → z-score pipeline.
-
-    Neutralisation is applied only when all three metadata fields are available;
-    ``is_st`` is honoured as an explicit row-level exclusion when supplied.
-    """
-    cols = list(feature_cols)
-    missing = [col for col in (*_KEYS, *cols) if col not in features]
-    if missing:
-        raise ValueError(f"features is missing columns {missing}")
-    out = features.copy()
-    out["date"] = pd.to_datetime(out["date"])
-    if "is_st" in out:
-        out = out.loc[~out["is_st"].fillna(False).astype(bool)].copy()
-    if bars_daily is not None and not bars_daily.empty:
-        bars = bars_daily.copy().rename(
-            columns={"date": "timestamp", "ticker": "entity_id"}
-        )
-        if {"timestamp", "entity_id"}.issubset(bars):
-            mask = UniverseFilter(UniverseConfig()).filter(bars, entity_info)
-            allowed = mask.stack().rename("_allowed").reset_index()
-            allowed.columns = ["date", "ticker", "_allowed"]
-            allowed["date"] = pd.to_datetime(allowed["date"])
-            out = out.merge(allowed, on=_KEYS, how="left")
-            out = out.loc[out["_allowed"].fillna(False)].drop(columns="_allowed")
-    if len(out) > 50_000:
-        import polars as pl
-
-        pl_df = pl.from_pandas(out)
-        for col in cols:
-            pl_df = pl_df.with_columns(pl.col(col).cast(pl.Float64))
-        pl_df = pl_df.with_columns(
-            [pl.col(col).median().over("date").alias(f"__med_{col}") for col in cols]
-        )
-        pl_df = pl_df.with_columns(
-            [
-                (pl.col(col) - pl.col(f"__med_{col}"))
-                .abs()
-                .median()
-                .over("date")
-                .alias(f"__mad_{col}")
-                for col in cols
-            ]
-        )
-        pl_df = pl_df.with_columns(
-            [
-                pl.when(pl.col(f"__mad_{col}") > 0)
-                .then(
-                    pl.col(col).clip(
-                        pl.col(f"__med_{col}") - 3.0 * 1.4826 * pl.col(f"__mad_{col}"),
-                        pl.col(f"__med_{col}") + 3.0 * 1.4826 * pl.col(f"__mad_{col}"),
-                    )
-                )
-                .otherwise(pl.col(col))
-                .alias(col)
-                for col in cols
-            ]
-        ).drop([f"__med_{col}" for col in cols] + [f"__mad_{col}" for col in cols])
-        pl_df = pl_df.with_columns(
-            [
-                pl.col(col).fill_null(pl.col(col).median().over("date")).alias(col)
-                for col in cols
-            ]
-        )
-        pl_df = pl_df.with_columns(
-            [
-                pl.when(pl.col(col).std().over("date") > 1e-12)
-                .then(
-                    (pl.col(col) - pl.col(col).mean().over("date"))
-                    / pl.col(col).std().over("date")
-                )
-                .otherwise(0.0)
-                .alias(col)
-                for col in cols
-            ]
-        )
-        out = pl_df.to_pandas()
-        if {"industry", "ln_market_cap"}.issubset(out.columns):
-            for col in cols:
-                out = neutralize(out, col, size_col="ln_market_cap")
-    else:
-        processor = PostProcessor()
-        for col in cols:
-            out[col] = pd.to_numeric(out[col], errors="coerce")
-            out = processor.transform(out, col)
-            if {"industry", "ln_market_cap"}.issubset(out.columns):
-                out = neutralize(out, col, size_col="ln_market_cap")
-    return out.sort_values(_KEYS, kind="mergesort").reset_index(drop=True)
+    """Delegate cross-sectional preprocessing to :func:`research.panel.preprocess_cross_sectional_features`."""
+    return preprocess_cross_sectional_features(
+        features, feature_cols, bars_daily=bars_daily, entity_info=entity_info
+    )
 
 
 def _validate_panel(
@@ -241,12 +145,16 @@ def train_lightgbm_baseline(
     train_end: str | pd.Timestamp | None = None,
     prediction_start: str | pd.Timestamp | None = None,
     params: dict[str, object] | None = None,
+    normalize_target: bool = False,
 ) -> pd.DataFrame:
     """Fit a LightGBM regressor strictly before the OOS period and score OOS rows."""
     import lightgbm as lgb
 
     clean, cols = _validate_panel(panel, feature_cols, target_col)
     train, pred = _split_panel(clean, train_end, prediction_start)
+    if normalize_target:
+        boundary = train["date"].max()
+        train = transform_target(train, target_col, boundary)
     model_params = {"n_estimators": 200, "seed": 7, "verbosity": -1}
     model_params.update(params or {})
     rounds = int(model_params.pop("n_estimators", 200))
@@ -260,28 +168,7 @@ def _normalize_training_targets(
     frame: pd.DataFrame, target_col: str, boundary: pd.Timestamp
 ) -> pd.DataFrame:
     """Two-sided 2.5% winsorization + per-date z-score on fitting rows only."""
-    out = frame.copy()
-    mask = out["date"] <= boundary
-    if not mask.any():
-        return out
-
-    def _winsorize_and_zscore(series: pd.Series) -> pd.Series:
-        vals = series.astype("float64")
-        if vals.notna().sum() < 2:
-            return vals.where(vals.isna(), 0.0)
-        low, high = float(vals.quantile(0.025)), float(vals.quantile(0.975))
-        clipped = vals.clip(low, high)
-        mu, sigma = float(clipped.mean()), float(clipped.std())
-        if not np.isfinite(sigma) or sigma <= 1e-12:
-            return clipped.where(clipped.isna(), 0.0)
-        return (clipped - mu) / sigma
-
-    out.loc[mask, target_col] = (
-        out.loc[mask]
-        .groupby("date", sort=False)[target_col]
-        .transform(_winsorize_and_zscore)
-    )
-    return out
+    return transform_target(frame, target_col, boundary)
 
 
 def train_transalpha(
@@ -482,8 +369,12 @@ def run_walk_forward_transalpha(
     weight_decay: float = 1e-5,
     early_stopping_patience: int = 5,
     random_state: int = 7,
+    oos_start: str | pd.Timestamp | None = None,
+    fold_cache_dir: str | Path | None = None,
 ) -> pd.DataFrame:
     """Fit one leakage-safe TransAlpha model per fold and concatenate OOS scores."""
+    import time
+
     clean, _ = _validate_panel(panel, feature_cols, target_col)
     folds = build_walk_forward_folds(
         clean["date"].unique(),
@@ -492,8 +383,39 @@ def run_walk_forward_transalpha(
         val_days=val_days,
         purge_days=purge_days,
     )
+    if oos_start is not None:
+        cutoff = pd.Timestamp(oos_start)
+        folds = [f for f in folds if pd.Timestamp(f.test_end) >= cutoff]
+    cache_path = Path(fold_cache_dir) if fold_cache_dir is not None else None
+    if cache_path is not None:
+        cache_path.mkdir(parents=True, exist_ok=True)
     predictions: list[pd.DataFrame] = []
-    for fold in folds:
+    for pos, fold in enumerate(folds, 1):
+        fold_file = (
+            cache_path / f"fold_{fold.fold_id:02d}.parquet" if cache_path else None
+        )
+        if fold_file is not None and fold_file.exists():
+            logger.info(
+                "WF fold %d/%d (id=%d): loaded from %s",
+                pos,
+                len(folds),
+                fold.fold_id,
+                fold_file.name,
+            )
+            predictions.append(pd.read_parquet(fold_file))
+            continue
+        t0 = time.monotonic()
+        logger.info(
+            "WF fold %d/%d (id=%d): train<=%s val=%s..%s test=%s..%s",
+            pos,
+            len(folds),
+            fold.fold_id,
+            fold.train_end.date(),
+            fold.val_start.date(),
+            fold.val_end.date(),
+            fold.test_start.date(),
+            fold.test_end.date(),
+        )
         fold_predictions = train_transalpha(
             clean,
             feature_cols,
@@ -521,11 +443,20 @@ def run_walk_forward_transalpha(
             early_stopping_patience=early_stopping_patience,
             random_state=random_state + fold.fold_id,
         )
-        predictions.append(
-            fold_predictions.loc[
-                fold_predictions["date"].between(fold.test_start, fold.test_end)
-            ]
+        trimmed = fold_predictions.loc[
+            fold_predictions["date"].between(fold.test_start, fold.test_end)
+        ].copy()
+        if fold_file is not None:
+            trimmed.to_parquet(fold_file, index=False)
+        logger.info(
+            "WF fold %d/%d (id=%d): finished in %.1fs (%d rows)",
+            pos,
+            len(folds),
+            fold.fold_id,
+            time.monotonic() - t0,
+            len(trimmed),
         )
+        predictions.append(trimmed)
     if not predictions:
         return pd.DataFrame(columns=[*_KEYS, "score"])
     return (
@@ -533,145 +464,6 @@ def run_walk_forward_transalpha(
         .sort_values(_KEYS, kind="mergesort")
         .reset_index(drop=True)
     )
-
-
-def evaluate_stratified_ic(
-    preds: pd.DataFrame,
-    targets: pd.DataFrame,
-    index_weights: pd.DataFrame | None = None,
-) -> dict[str, dict[str, float]]:
-    """Evaluate daily RankIC/ICIR and top-minus-bottom quintile returns by universe."""
-    for frame, name, value in (
-        (preds, "preds", "score"),
-        (targets, "targets", "target"),
-    ):
-        missing = [col for col in (*_KEYS, value) if col not in frame]
-        if missing:
-            raise ValueError(f"{name} is missing columns {missing}")
-    joined = preds[_KEYS + ["score"]].merge(
-        targets[_KEYS + ["target"]], on=_KEYS, how="inner"
-    )
-    joined["date"] = pd.to_datetime(joined["date"])
-
-    def metrics(frame: pd.DataFrame) -> dict[str, float]:
-        daily_ic = (
-            frame.groupby("date", sort=True)
-            .apply(
-                lambda item: item["score"].corr(item["target"], method="spearman"),
-                include_groups=False,
-            )
-            .dropna()
-        )
-        spreads: list[float] = []
-        for _, item in frame.groupby("date", sort=True):
-            if len(item) < 5 or item["score"].nunique() < 2:
-                continue
-            q = pd.qcut(item["score"].rank(method="first"), 5, labels=False)
-            spreads.append(
-                float(
-                    item.loc[q == 4, "target"].mean()
-                    - item.loc[q == 0, "target"].mean()
-                )
-            )
-        ic = float(daily_ic.mean()) if len(daily_ic) else float("nan")
-        std = float(daily_ic.std(ddof=1)) if len(daily_ic) > 1 else float("nan")
-        return {
-            "rank_ic": ic,
-            "icir": ic / std if std and np.isfinite(std) and std != 0 else float("nan"),
-            "quantile_spread": float(np.mean(spreads)) if spreads else float("nan"),
-            "n_dates": float(len(daily_ic)),
-        }
-
-    output = {"All-A": metrics(joined)}
-    if index_weights is not None:
-        required = {"date", "ticker"}
-        if not required.issubset(index_weights):
-            raise ValueError("index_weights must carry date and ticker")
-        weight_col = next(
-            (col for col in ("index_code", "index", "symbol") if col in index_weights),
-            None,
-        )
-        if weight_col is None:
-            raise ValueError("index_weights must carry index_code, index, or symbol")
-        weights = index_weights.copy()
-        weights["date"] = pd.to_datetime(weights["date"])
-        for code, label in (
-            ("000300.SH", "CSI 300"),
-            ("000905.SH", "CSI 500"),
-            ("000852.SH", "CSI 1000"),
-        ):
-            keys = weights.loc[weights[weight_col] == code, _KEYS].drop_duplicates()
-            output[label] = metrics(joined.merge(keys, on=_KEYS, how="inner"))
-    return output
-
-
-def evaluate_pure_alpha_ic(
-    preds: pd.DataFrame,
-    targets: pd.DataFrame,
-    *,
-    industry_df: pd.DataFrame | None = None,
-    mcap_df: pd.DataFrame | None = None,
-    index_weights: pd.DataFrame | None = None,
-) -> dict[str, object]:
-    """Report IC after daily industry-and-size neutralisation of model scores.
-
-    Neutralisation is deliberately performed before every universe split, so the
-    CSI reports are evaluations of one common All-A pure-alpha signal rather
-    than separately fitted, index-specific residuals.  When either metadata
-    frame is absent scores are left unchanged, which keeps the helper useful on
-    historical panels that do not carry both exposures.
-    """
-    required = set(_KEYS + ["score"])
-    if not required.issubset(preds.columns):
-        raise ValueError("preds must carry date, ticker, and score")
-    if not set(_KEYS + ["target"]).issubset(targets.columns):
-        raise ValueError("targets must carry date, ticker, and target")
-    scores = preds[_KEYS + ["score"]].copy()
-    scores["date"] = pd.to_datetime(scores["date"])
-    if industry_df is not None and mcap_df is not None:
-        if not set(_KEYS + ["industry"]).issubset(industry_df.columns):
-            raise ValueError("industry_df must carry date, ticker, and industry")
-        if not set(_KEYS + ["ln_market_cap"]).issubset(mcap_df.columns):
-            raise ValueError("mcap_df must carry date, ticker, and ln_market_cap")
-        industry = industry_df[_KEYS + ["industry"]].copy()
-        market_cap = mcap_df[_KEYS + ["ln_market_cap"]].copy()
-        for frame in (industry, market_cap):
-            frame["date"] = pd.to_datetime(frame["date"])
-            if frame.duplicated(_KEYS).any():
-                raise ValueError("neutralisation metadata has duplicate (date, ticker)")
-        scores = scores.merge(industry, on=_KEYS, how="left").merge(
-            market_cap, on=_KEYS, how="left"
-        )
-        scores = neutralize(
-            scores,
-            "score",
-            industry_col="industry",
-            size_col="ln_market_cap",
-        )
-        scores = scores[_KEYS + ["score"]]
-    overall = evaluate_stratified_ic(scores, targets, index_weights)
-    by_year: dict[str, dict[str, dict[str, float]]] = {}
-    for year, year_scores in scores.groupby(scores["date"].dt.year, sort=True):
-        if pd.isna(year):
-            continue
-        year_start = pd.Timestamp(year=int(year), month=1, day=1)
-        year_end = year_start + pd.DateOffset(years=1) - pd.Timedelta(days=1)
-        year_targets = targets.copy()
-        year_targets["date"] = pd.to_datetime(year_targets["date"])
-        year_targets = year_targets.loc[
-            year_targets["date"].between(year_start, year_end)
-        ]
-        year_weights = index_weights
-        if index_weights is not None:
-            year_weights = index_weights.copy()
-            year_weights["date"] = pd.to_datetime(year_weights["date"])
-            year_weights = year_weights.loc[
-                year_weights["date"].between(year_start, year_end)
-            ]
-        by_year[str(int(year))] = evaluate_stratified_ic(
-            year_scores, year_targets, year_weights
-        )
-    return {**overall, "by_year": by_year}
 
 
 def _load_experiment_panel(
@@ -744,10 +536,24 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Run TransAlpha LightGBM/Transformer comparison"
     )
-    parser.add_argument("--mode", choices=("full_16f", "l2_18f"), default="full_16f")
+    parser.add_argument(
+        "--mode",
+        choices=("full_16f", "l2_18f", "l2_32f", "full_32f"),
+        default="full_16f",
+    )
     parser.add_argument("--experiment-id", default="transalpha")
+    parser.add_argument(
+        "--normalize-target",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--num-trials", type=int, default=1)
     args = parser.parse_args(argv)
-    config = ExperimentConfig(mode=args.mode)
+    config = ExperimentConfig(
+        mode=args.mode,
+        normalize_target=args.normalize_target,
+        num_trials=args.num_trials,
+    )
     panel, features, bars = _load_experiment_panel(config)
     panel = preprocess_features(panel, features, bars_daily=bars)
     features, dropped = prune_collinear_features(
@@ -759,6 +565,7 @@ def main(argv: list[str] | None = None) -> None:
         train_end=config.train_end,
         prediction_start=config.test_start,
         params=config.lightgbm_params,
+        normalize_target=config.normalize_target,
     )
     transalpha = train_transalpha(
         panel,
@@ -769,6 +576,7 @@ def main(argv: list[str] | None = None) -> None:
         d_model=config.d_model,
         dropout=config.dropout,
         tau=config.tau,
+        normalize_target=config.normalize_target,
         activation=config.activation,
         pool_mode=config.pool_mode,
         use_temporal_decay=config.use_temporal_decay,
@@ -784,9 +592,23 @@ def main(argv: list[str] | None = None) -> None:
     targets = panel.loc[
         panel["date"] >= pd.Timestamp(config.test_start), _KEYS + ["target"]
     ]
+    lgbm_buf = evaluate_buffered_portfolio(
+        lgbm, targets, top_k=config.top_k, buffer_k=config.buffer_k
+    )
+    trans_buf = evaluate_buffered_portfolio(
+        transalpha, targets, top_k=config.top_k, buffer_k=config.buffer_k
+    )
+    n_oos_dates = max(int(targets["date"].nunique()), 2)
     metrics = {
         "lightgbm": evaluate_stratified_ic(lgbm, targets),
         "transalpha": evaluate_stratified_ic(transalpha, targets),
+        "lightgbm_buffered": lgbm_buf,
+        "transalpha_buffered": trans_buf,
+        "transalpha_dsr": deflated_sharpe_ratio(
+            float(trans_buf["net_sharpe"]),
+            n_obs=n_oos_dates,
+            num_trials=config.num_trials,
+        ),
         "dropped_features": dropped,
     }
     path = write_experiment(args.experiment_id, metrics, asdict(config))

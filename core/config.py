@@ -27,6 +27,26 @@ def get_data_root() -> Path:
     return override if override is not None else Path(DATA_ROOT)
 
 
+def get_quant_cpp_python_dir() -> Path:
+    """返回 ``Quant_cpp`` pybind11 扩展目录（优先读取 ``QUANT_CPP_PYTHON_DIR`` 环境变量）。"""
+    return Path(
+        os.environ.get(
+            "QUANT_CPP_PYTHON_DIR",
+            "/Users/nachuan/Documents/Quant_cpp/build/python-release/python",
+        )
+    )
+
+
+def get_orderflow_verify_bin() -> Path:
+    """返回 ``orderflow_verify_snapshots`` 可执行文件路径（优先读取 ``ORDERFLOW_VERIFY_BIN``）。"""
+    return Path(
+        os.environ.get(
+            "ORDERFLOW_VERIFY_BIN",
+            "/Users/nachuan/Documents/Quant_cpp/build/libs/orderflow_engine/benchmarks/orderflow_verify_snapshots",
+        )
+    )
+
+
 def set_data_root(path: str | Path) -> contextvars.Token[Path | None]:
     """设置当前上下文的数据根目录并返回用于恢复的 ``Token``。"""
     return _data_root_var.set(Path(path))
