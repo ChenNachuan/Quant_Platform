@@ -102,7 +102,7 @@ def _validate_feature_panel(
         raise ValueError(f"panel is missing columns {missing}")
     extra = [
         col
-        for col in ("label_available_at", "target")
+        for col in ("label_available_at", "label_end_time", "target")
         if col in panel.columns and col not in required
     ]
     frame = panel[[*required, *extra]].copy()
@@ -119,6 +119,7 @@ def _filter_mature_labeled_rows(
     target_col: str,
     *,
     fit_cutoff: pd.Timestamp | None = None,
+    label_end_before: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     if target_col not in frame.columns:
         raise ValueError(f"panel is missing target column {target_col!r}")
@@ -128,6 +129,9 @@ def _filter_mature_labeled_rows(
     if "label_available_at" in out.columns and fit_cutoff is not None:
         avail = pd.to_datetime(out["label_available_at"])
         out = out.loc[avail <= fit_cutoff]
+    if "label_end_time" in out.columns and label_end_before is not None:
+        end_ts = pd.to_datetime(out["label_end_time"])
+        out = out.loc[end_ts < label_end_before]
     return out
 
 
@@ -326,11 +330,40 @@ def train_transalpha(
     if not train_dates:
         raise ValueError("training period contains no rows after validation split")
 
-    fit_frame = _filter_mature_labeled_rows(
-        clean_features.loc[clean_features["date"] <= fit_boundary],
-        target_col,
-        fit_cutoff=fit_boundary,
+    train_fit_cutoff = (
+        pd.Timestamp(val_start) if val_start is not None else fit_boundary
     )
+    train_end_before = (
+        pd.Timestamp(val_start)
+        if val_start is not None
+        else (pd.Timestamp(prediction_start) if prediction_start is not None else None)
+    )
+    train_fit = _filter_mature_labeled_rows(
+        clean_features.loc[clean_features["date"].isin(train_dates)],
+        target_col,
+        fit_cutoff=train_fit_cutoff,
+        label_end_before=train_end_before,
+    )
+    if val_dates:
+        val_fit_cutoff = (
+            pd.Timestamp(prediction_start)
+            if prediction_start is not None
+            else fit_boundary
+        )
+        val_end_before = (
+            pd.Timestamp(prediction_start) if prediction_start is not None else None
+        )
+        val_fit = _filter_mature_labeled_rows(
+            clean_features.loc[clean_features["date"].isin(val_dates)],
+            target_col,
+            fit_cutoff=val_fit_cutoff,
+            label_end_before=val_end_before,
+        )
+        fit_frame = pd.concat([train_fit, val_fit], ignore_index=False).sort_values(
+            _KEYS, kind="mergesort"
+        )
+    else:
+        fit_frame = train_fit
     if normalize_target:
         fit_frame = _normalize_training_targets(fit_frame, target_col, fit_boundary)
 
@@ -479,17 +512,22 @@ def run_walk_forward_transalpha(
     random_state: int = 7,
     oos_start: str | pd.Timestamp | None = None,
     fold_cache_dir: str | Path | None = None,
+    window_mode: Literal["expanding", "rolling"] = "expanding",
+    collinearity_threshold: float | None = None,
 ) -> pd.DataFrame:
     """Fit one leakage-safe TransAlpha model per fold and concatenate OOS scores."""
+    import hashlib
+    import json
     import time
 
-    clean, _ = _validate_feature_panel(panel, feature_cols)
+    clean, cols = _validate_feature_panel(panel, feature_cols)
     folds = build_walk_forward_folds(
         clean["date"].unique(),
         train_years=train_years,
         step_months=step_months,
         val_days=val_days,
         purge_days=purge_days,
+        window_mode=window_mode,
     )
     if oos_start is not None:
         cutoff = pd.Timestamp(oos_start)
@@ -499,34 +537,93 @@ def run_walk_forward_transalpha(
         cache_path.mkdir(parents=True, exist_ok=True)
     predictions: list[pd.DataFrame] = []
     for pos, fold in enumerate(folds, 1):
+        fold_panel = clean.loc[
+            clean["date"].between(fold.train_start, fold.test_end)
+        ].copy()
+        if collinearity_threshold is not None:
+            train_slice = fold_panel.loc[fold_panel["date"] <= fold.train_end]
+            selected_cols, _ = prune_collinear_features(
+                train_slice, cols, threshold=collinearity_threshold
+            )
+        else:
+            selected_cols = list(cols)
+
+        fold_meta_payload = {
+            "fold_id": fold.fold_id,
+            "window_mode": window_mode,
+            "train_start": str(fold.train_start.date()),
+            "train_end": str(fold.train_end.date()),
+            "val_start": str(fold.val_start.date()),
+            "val_end": str(fold.val_end.date()),
+            "test_start": str(fold.test_start.date()),
+            "test_end": str(fold.test_end.date()),
+            "feature_cols": cols,
+            "selected_cols": selected_cols,
+            "collinearity_threshold": collinearity_threshold,
+            "target_col": target_col,
+            "seq_len": seq_len,
+            "d_model": d_model,
+            "dropout": dropout,
+            "tau": tau,
+            "head_type": head_type,
+            "bottleneck_dim": bottleneck_dim,
+            "normalize_target": normalize_target,
+            "activation": activation,
+            "pool_mode": pool_mode,
+            "use_temporal_decay": use_temporal_decay,
+            "decay_init": decay_init,
+            "lr": lr,
+            "epochs": epochs,
+            "weight_decay": weight_decay,
+            "decay_half_life": decay_half_life,
+            "early_stopping_patience": early_stopping_patience,
+            "random_state": random_state + fold.fold_id,
+            "n_rows": len(fold_panel),
+        }
+        cache_key = hashlib.sha256(
+            json.dumps(fold_meta_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
         fold_file = (
             cache_path / f"fold_{fold.fold_id:02d}.parquet" if cache_path else None
         )
-        if fold_file is not None and fold_file.exists():
-            logger.info(
-                "WF fold %d/%d (id=%d): loaded from %s",
-                pos,
-                len(folds),
-                fold.fold_id,
-                fold_file.name,
-            )
-            predictions.append(pd.read_parquet(fold_file))
-            continue
+        meta_file = (
+            cache_path / f"fold_{fold.fold_id:02d}.meta.json" if cache_path else None
+        )
+        if (
+            fold_file is not None
+            and meta_file is not None
+            and fold_file.exists()
+            and meta_file.exists()
+        ):
+            cached_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if cached_meta.get("cache_key") == cache_key:
+                logger.info(
+                    "WF fold %d/%d (id=%d): loaded from %s",
+                    pos,
+                    len(folds),
+                    fold.fold_id,
+                    fold_file.name,
+                )
+                predictions.append(pd.read_parquet(fold_file))
+                continue
         t0 = time.monotonic()
         logger.info(
-            "WF fold %d/%d (id=%d): train<=%s val=%s..%s test=%s..%s",
+            "WF fold %d/%d (id=%d): train=%s..%s val=%s..%s test=%s..%s features=%d",
             pos,
             len(folds),
             fold.fold_id,
+            fold.train_start.date(),
             fold.train_end.date(),
             fold.val_start.date(),
             fold.val_end.date(),
             fold.test_start.date(),
             fold.test_end.date(),
+            len(selected_cols),
         )
         fold_predictions = train_transalpha(
-            clean,
-            feature_cols,
+            fold_panel,
+            selected_cols,
             target_col=target_col,
             train_end=fold.train_end,
             prediction_start=fold.test_start,
@@ -554,8 +651,13 @@ def run_walk_forward_transalpha(
         trimmed = fold_predictions.loc[
             fold_predictions["date"].between(fold.test_start, fold.test_end)
         ].copy()
-        if fold_file is not None:
+        if fold_file is not None and meta_file is not None:
             trimmed.to_parquet(fold_file, index=False)
+            fold_meta_payload["cache_key"] = cache_key
+            meta_file.write_text(
+                json.dumps(fold_meta_payload, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
         logger.info(
             "WF fold %d/%d (id=%d): finished in %.1fs (%d rows)",
             pos,
@@ -664,8 +766,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     panel, features, bars = _load_experiment_panel(config)
     panel = preprocess_features(panel, features, bars_daily=bars)
+    fit_only_panel = panel.loc[panel["date"] <= pd.Timestamp(config.train_end)]
     features, dropped = prune_collinear_features(
-        panel, features, config.collinearity_threshold
+        fit_only_panel, features, config.collinearity_threshold
     )
     lgbm = train_lightgbm_baseline(
         panel,

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Literal, Sequence
 
 import numpy as np
 import pandas as pd
 
+WindowMode = Literal["expanding", "rolling"]
+
 __all__ = [
     "WalkForwardFold",
+    "WindowMode",
     "build_walk_forward_folds",
     "compute_time_decay_weights",
 ]
@@ -17,7 +20,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class WalkForwardFold:
-    """One expanding-window training, validation, and out-of-sample test split."""
+    """One expanding or rolling training, validation, and out-of-sample test split."""
 
     fold_id: int
     train_start: pd.Timestamp
@@ -26,6 +29,7 @@ class WalkForwardFold:
     val_end: pd.Timestamp
     test_start: pd.Timestamp
     test_end: pd.Timestamp
+    window_mode: WindowMode = "expanding"
 
 
 def _sorted_unique_dates(dates: Sequence[pd.Timestamp | str]) -> pd.DatetimeIndex:
@@ -45,12 +49,14 @@ def build_walk_forward_folds(
     step_months: int = 6,
     val_days: int = 60,
     purge_days: int = 2,
+    window_mode: WindowMode = "expanding",
 ) -> list[WalkForwardFold]:
-    """Build expanding training folds with validation/test leakage purge gaps.
+    """Build expanding or rolling training folds with validation/test leakage purge gaps.
 
-    Boundaries are always selected from sorted unique *trading* dates.  Training
-    starts at the first available date and expands each fold.  The two gaps are
-    counted in trading dates: exactly ``purge_days`` observations separate
+    Boundaries are always selected from sorted unique *trading* dates.  In
+    ``expanding`` mode training starts at the first available date; in
+    ``rolling`` mode it starts at ``test_start - train_years`` aligned to the
+    trading calendar.  Exactly ``purge_days`` observations separate
     train/validation and validation/test, respectively.
     """
     if train_years <= 0:
@@ -61,6 +67,10 @@ def build_walk_forward_folds(
         raise ValueError("val_days must be positive")
     if purge_days < 0:
         raise ValueError("purge_days must be non-negative")
+    if window_mode not in ("expanding", "rolling"):
+        raise ValueError(
+            f"window_mode must be 'expanding' or 'rolling', got {window_mode!r}"
+        )
 
     trading_dates = _sorted_unique_dates(dates)
     if trading_dates.empty:
@@ -83,16 +93,24 @@ def build_walk_forward_folds(
         val_end_index = test_start_index - purge_days - 1
         val_start_index = val_end_index - val_days + 1
         train_end_index = val_start_index - purge_days - 1
-        if train_end_index >= 0:
+        if window_mode == "rolling":
+            rolling_start = test_start - pd.DateOffset(years=train_years)
+            train_start_index = int(
+                trading_dates.searchsorted(rolling_start, side="left")
+            )
+        else:
+            train_start_index = 0
+        if train_end_index >= train_start_index:
             folds.append(
                 WalkForwardFold(
                     fold_id=fold_id,
-                    train_start=trading_dates[0],
+                    train_start=trading_dates[train_start_index],
                     train_end=trading_dates[train_end_index],
                     val_start=trading_dates[val_start_index],
                     val_end=trading_dates[val_end_index],
                     test_start=test_start,
                     test_end=trading_dates[test_end_index],
+                    window_mode=window_mode,
                 )
             )
             fold_id += 1
