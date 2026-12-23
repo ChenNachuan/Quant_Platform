@@ -24,7 +24,11 @@ from research.backtest_metrics import (
     evaluate_pure_alpha_ic as evaluate_pure_alpha_ic,
     evaluate_stratified_ic,
 )
-from research.labeling import forward_open_return, transform_target
+from research.labeling import (
+    build_forward_open_labels,
+    forward_open_return,
+    transform_target,
+)
 from research.ml.signal import write_experiment
 from research.ml.transalpha import (
     TransAlphaConfig,
@@ -102,7 +106,14 @@ def _validate_feature_panel(
         raise ValueError(f"panel is missing columns {missing}")
     extra = [
         col
-        for col in ("label_available_at", "label_end_time", "target")
+        for col in (
+            "decision_time",
+            "entry_time",
+            "label_end_time",
+            "label_available_at",
+            "label_status",
+            "target",
+        )
         if col in panel.columns and col not in required
     ]
     frame = panel[[*required, *extra]].copy()
@@ -120,9 +131,20 @@ def _filter_mature_labeled_rows(
     *,
     fit_cutoff: pd.Timestamp | None = None,
     label_end_before: pd.Timestamp | None = None,
+    require_maturity_metadata: bool = False,
 ) -> pd.DataFrame:
     if target_col not in frame.columns:
         raise ValueError(f"panel is missing target column {target_col!r}")
+    if require_maturity_metadata:
+        missing_meta = [
+            col
+            for col in ("label_available_at", "label_end_time")
+            if col not in frame.columns
+        ]
+        if missing_meta:
+            raise ValueError(
+                f"formal training mode requires {missing_meta} maturity metadata"
+            )
     out = frame.copy()
     out[target_col] = pd.to_numeric(out[target_col], errors="coerce")
     out = out.dropna(subset=[target_col])
@@ -204,6 +226,7 @@ def train_lightgbm_baseline(
     prediction_start: str | pd.Timestamp | None = None,
     params: dict[str, object] | None = None,
     normalize_target: bool = False,
+    require_maturity_metadata: bool = False,
 ) -> pd.DataFrame:
     """Fit a LightGBM regressor strictly before the OOS period and score OOS rows."""
     import lightgbm as lgb
@@ -211,7 +234,12 @@ def train_lightgbm_baseline(
     clean_features, cols = _validate_feature_panel(panel, feature_cols)
     train_raw, pred = _split_panel(clean_features, train_end, prediction_start)
     boundary = train_raw["date"].max()
-    train = _filter_mature_labeled_rows(train_raw, target_col, fit_cutoff=boundary)
+    train = _filter_mature_labeled_rows(
+        train_raw,
+        target_col,
+        fit_cutoff=boundary,
+        require_maturity_metadata=require_maturity_metadata,
+    )
     if train.empty:
         raise ValueError("training period contains no mature labeled rows")
     if normalize_target:
@@ -304,6 +332,7 @@ def train_transalpha(
     decay_half_life: int = 252,
     early_stopping_patience: int = 5,
     random_state: int = 7,
+    require_maturity_metadata: bool = False,
 ) -> pd.DataFrame:
     """Train TransAlpha with causal sequences and validation-RankIC early stopping."""
     if seq_len < 1 or epochs < 1 or tau <= 0:
@@ -343,6 +372,7 @@ def train_transalpha(
         target_col,
         fit_cutoff=train_fit_cutoff,
         label_end_before=train_end_before,
+        require_maturity_metadata=require_maturity_metadata,
     )
     if val_dates:
         val_fit_cutoff = (
@@ -358,6 +388,7 @@ def train_transalpha(
             target_col,
             fit_cutoff=val_fit_cutoff,
             label_end_before=val_end_before,
+            require_maturity_metadata=require_maturity_metadata,
         )
         fit_frame = pd.concat([train_fit, val_fit], ignore_index=False).sort_values(
             _KEYS, kind="mergesort"
@@ -514,6 +545,7 @@ def run_walk_forward_transalpha(
     fold_cache_dir: str | Path | None = None,
     window_mode: Literal["expanding", "rolling"] = "expanding",
     collinearity_threshold: float | None = None,
+    require_maturity_metadata: bool = False,
 ) -> pd.DataFrame:
     """Fit one leakage-safe TransAlpha model per fold and concatenate OOS scores."""
     import hashlib
@@ -548,6 +580,33 @@ def run_walk_forward_transalpha(
         else:
             selected_cols = list(cols)
 
+        def _frame_digest(df: pd.DataFrame, subset_cols: list[str]) -> str:
+            present = [c for c in subset_cols if c in df.columns]
+            if df.empty or not present:
+                return "empty"
+            ordered = df[present].sort_values(
+                [c for c in _KEYS if c in present], kind="mergesort"
+            )
+            hashed = pd.util.hash_pandas_object(ordered, index=False).to_numpy()
+            return hashlib.sha256(hashed.tobytes()).hexdigest()
+
+        fit_rows = fold_panel.loc[fold_panel["date"] <= fold.val_end]
+        pred_rows = fold_panel.loc[
+            fold_panel["date"].between(fold.test_start, fold.test_end)
+        ]
+        fit_fp = _frame_digest(
+            fit_rows,
+            [
+                *_KEYS,
+                *selected_cols,
+                target_col,
+                "label_available_at",
+                "label_end_time",
+            ],
+        )
+        # Strictly exclude target / future label columns from prediction feature fingerprint
+        pred_fp = _frame_digest(pred_rows, [*_KEYS, *selected_cols])
+
         fold_meta_payload = {
             "fold_id": fold.fold_id,
             "window_mode": window_mode,
@@ -578,6 +637,9 @@ def run_walk_forward_transalpha(
             "decay_half_life": decay_half_life,
             "early_stopping_patience": early_stopping_patience,
             "random_state": random_state + fold.fold_id,
+            "require_maturity_metadata": require_maturity_metadata,
+            "train_fit_fingerprint": fit_fp,
+            "pred_feature_fingerprint": pred_fp,
             "n_rows": len(fold_panel),
         }
         cache_key = hashlib.sha256(
@@ -647,6 +709,7 @@ def run_walk_forward_transalpha(
             decay_half_life=decay_half_life,
             early_stopping_patience=early_stopping_patience,
             random_state=random_state + fold.fold_id,
+            require_maturity_metadata=require_maturity_metadata,
         )
         trimmed = fold_predictions.loc[
             fold_predictions["date"].between(fold.test_start, fold.test_end)
@@ -712,9 +775,26 @@ def _load_experiment_panel(
         .to_pandas()
     )
     bars["date"] = pd.to_datetime(bars["date"])
-    labels = compute_forward_open_return(bars)
-    panel = bars[_KEYS].copy()
-    panel["target"] = labels
+    cal_path = root / "asset" / "cn_calendar" / "sse.parquet"
+    if not cal_path.exists():
+        raise FileNotFoundError(f"Official trading calendar not found: {cal_path}")
+    cal_df = pd.read_parquet(cal_path)
+    date_col = "cal_date" if "cal_date" in cal_df.columns else "trade_date"
+    if "is_open" in cal_df.columns:
+        cal_df = cal_df.loc[cal_df["is_open"].astype(bool)]
+    calendar = pd.DatetimeIndex(sorted(pd.to_datetime(cal_df[date_col]).unique()))
+    labels_df = build_forward_open_labels(bars, horizon=1, calendar=calendar)
+    panel = labels_df[
+        [
+            *_KEYS,
+            "decision_time",
+            "entry_time",
+            "label_end_time",
+            "label_available_at",
+            "label_status",
+            "target",
+        ]
+    ].copy()
 
     start_year = int(config.train_start[:4])
     end_year = int(config.test_end[:4])
@@ -777,6 +857,7 @@ def main(argv: list[str] | None = None) -> None:
         prediction_start=config.test_start,
         params=config.lightgbm_params,
         normalize_target=config.normalize_target,
+        require_maturity_metadata=True,
     )
     transalpha = train_transalpha(
         panel,
@@ -799,6 +880,7 @@ def main(argv: list[str] | None = None) -> None:
         val_end=config.val_end,
         decay_half_life=config.decay_half_life,
         early_stopping_patience=config.early_stopping_patience,
+        require_maturity_metadata=True,
     )
     targets = panel.loc[
         panel["date"] >= pd.Timestamp(config.test_start), _KEYS + ["target"]
