@@ -50,3 +50,8 @@ V3+实现,当前只登记路径,不实现代码。
 - 特征输出为标准DataFrame,聚合后走factor存储规范
 - L2表schema见storage_schema.md的V3+预留
 - 不需要:新事件类型、新时间模型、tick回放引擎、on_tick()策略接口
+
+### P04 订单事件与唯一成交契约（v2.0）
+- **48B C++ LOB ABI 保持不变**：`cn_stock_orderflow_events`（`EVENT_ADD`/`EVENT_CANCEL`/`EVENT_EXECUTE`）仅用于盘口重建，不承载唯一成交方向契约。
+- **唯一成交事实表**：`data/orderflow_cleaner.py` 提供 `clean_unique_trades_szse` / `clean_unique_trades_sse` / `clean_unique_trades`（输出 `TRADES_COLUMNS`，主键 `(trade_date, ticker, exchange_trade_key)`），按频道隔离序号、撤单贡献为 0、保留 `SIDE_UNKNOWN = 0`（严禁默认卖出）。
+- **v2 微观结构因子隔离**：`factor_library/stock/orderflow_microstructure.py`（`MICROSTRUCTURE_FACTOR_VERSION = "2.0"`）中的 `l2_vpin`（支持跨等成交量桶精确拆分）、`l2_active_buy_ratio`、`l2_large_order_imbalance`、`l2_kyle_lambda` 强制依赖 `cn_stock_orderflow_trades`；缺失唯一成交时显式报错或按 `on_missing_trades="nan"` 标记缺失。

@@ -59,6 +59,6 @@ class CrossSectionalBacktest:
 详见 [research/cross_sectional_backtest.py](../../../research/cross_sectional_backtest.py)。
 
 核心约定：
-- 主循环按 `_select_rebalance_dates(dates, freq)` 选出调仓日，每个调仓日依次执行：`_mark_to_market`（按当日收盘价重估净值）→ `strategy.on_rebalance` 输出权重 → `execution.order_generation.generate_orders` 生成目标订单 → `_advance_fill_clock` 推进至下一交易日（T+1）→ `broker.submit_orders(orders)` 完成风控、撮合与账本更新。
-- 内部 `_BrokerAccount` 将 `broker.get_account()` 与 `broker.get_positions()` 适配为 `generate_orders` 与策略所需的统一账户/持仓视图。
-- 截面策略（矩阵计算目标权重）与时序策略（逐 bar 单票信号）最终写入同一 `Journal` 结构，使下游绩效归因与净值对拍接口完全统一。
+- 主循环按**每个交易日**推进估值与公司行动，调仓频率（`_select_rebalance_dates(dates, freq)`）独立于估值频率：每个交易日依次执行 `T+1` 待撮合订单结算 → 开盘前公司行动（`apply_corporate_action`）→ 按未复权收盘价 `_mark_to_market` 并记录账户 `nav_series` 与校验资产恒等式 → 若当日为调仓日且非末日，调用 `strategy.on_rebalance` + `generate_orders` 排队至下一交易日。
+- 正式回测的 `total_return`、`annualized_return`、`volatility`、`sharpe`、`max_drawdown` 全部源自同一实际账户 `nav_series`；`Buffer` 向量化快算与 `price_return_path` 仅作研究诊断。
+- 预测样本与未来标签严格解耦（P01），交易日历对齐标签并记录 `decision_time` / `entry_time` / `label_end_time` / `label_available_at` / `label_status`（P02），逐折特征选择与 Purging 在训练折内完成且 `fold_cache_dir` 绑定参数与输入指纹（P03）。
