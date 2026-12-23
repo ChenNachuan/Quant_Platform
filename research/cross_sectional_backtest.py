@@ -66,6 +66,26 @@ class CrossSectionalBacktest:
         self._broker = broker
         self.nav_series: pd.Series = pd.Series(dtype="float64")
 
+    def _submit_deferred(
+        self,
+        day: date,
+        pending_decision_day: date | None,
+        pending_weights: dict[str, float],
+        pending_orders: list[dict],
+    ) -> dict:
+        if hasattr(self._broker, "fill_date"):
+            self._broker.fill_date = day
+        if hasattr(self._broker, "decision_date") and pending_decision_day is not None:
+            self._broker.decision_date = pending_decision_day
+        fills = self._broker.submit_orders(pending_orders)
+        return {
+            "date": pending_decision_day,
+            "fill_date": day,
+            "weights": pending_weights,
+            "orders": pending_orders,
+            "fills": fills,
+        }
+
     def run(
         self,
         strategy: BaseCrossStrategy,
@@ -73,6 +93,7 @@ class CrossSectionalBacktest:
         dates: list[date],
         *,
         corporate_actions: list | None = None,
+        defer_fills: bool = False,
     ) -> list[dict]:
         """按每个交易日推进估值与公司行动，调仓频率独立于估值频率。"""
         freq = strategy.rebalance_freq
@@ -86,23 +107,11 @@ class CrossSectionalBacktest:
         pending_weights: dict[str, float] = {}
 
         for idx, day in enumerate(dates):
-            if pending_orders:
-                if hasattr(self._broker, "fill_date"):
-                    self._broker.fill_date = day
-                if (
-                    hasattr(self._broker, "decision_date")
-                    and pending_decision_day is not None
-                ):
-                    self._broker.decision_date = pending_decision_day
-                fills = self._broker.submit_orders(pending_orders)
+            if defer_fills and pending_orders:
                 results.append(
-                    {
-                        "date": pending_decision_day,
-                        "fill_date": day,
-                        "weights": pending_weights,
-                        "orders": pending_orders,
-                        "fills": fills,
-                    }
+                    self._submit_deferred(
+                        day, pending_decision_day, pending_weights, pending_orders
+                    )
                 )
                 pending_orders = []
                 pending_decision_day = None
@@ -119,15 +128,35 @@ class CrossSectionalBacktest:
             if ledger is not None and hasattr(ledger, "assert_asset_identity"):
                 ledger.assert_asset_identity()
 
-            if day in rebalance_set and idx + 1 < len(dates):
-                account = _BrokerAccount(self._broker)
-                positions = _extract_positions(self._broker)
-                weights = strategy.on_rebalance(day, bars, positions, account)
-                target_df = _weights_frame(weights)
-                orders = generate_orders(target_df, account, account.nav, bars, day)
-                pending_orders = orders
-                pending_decision_day = day
-                pending_weights = weights
+            if day in rebalance_set:
+                if defer_fills:
+                    if idx + 1 < len(dates):
+                        account = _BrokerAccount(self._broker)
+                        positions = _extract_positions(self._broker)
+                        weights = strategy.on_rebalance(day, bars, positions, account)
+                        target_df = _weights_frame(weights)
+                        orders = generate_orders(
+                            target_df, account, account.nav, bars, day
+                        )
+                        pending_orders = orders
+                        pending_decision_day = day
+                        pending_weights = weights
+                else:
+                    account = _BrokerAccount(self._broker)
+                    positions = _extract_positions(self._broker)
+                    weights = strategy.on_rebalance(day, bars, positions, account)
+                    target_df = _weights_frame(weights)
+                    orders = generate_orders(target_df, account, account.nav, bars, day)
+                    _advance_fill_clock(self._broker, day, dates)
+                    fills = self._broker.submit_orders(orders)
+                    results.append(
+                        {
+                            "date": day,
+                            "weights": weights,
+                            "orders": orders,
+                            "fills": fills,
+                        }
+                    )
 
         self.nav_series = pd.Series(nav_by_date, dtype="float64")
         return results

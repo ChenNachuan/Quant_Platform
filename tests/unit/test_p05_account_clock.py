@@ -66,7 +66,9 @@ def test_three_day_nav_cash_and_daily_pnl_identity() -> None:
         }
     )
     bt = CrossSectionalBacktest(broker)
-    results = bt.run(_FixedBuyDay1Strategy(freq="monthly"), bars, dates)
+    results = bt.run(
+        _FixedBuyDay1Strategy(freq="monthly"), bars, dates, defer_fills=True
+    )
 
     # All 3 trading days must appear in daily NAV even when rebalance_freq='monthly'
     assert hasattr(bt, "nav_series")
@@ -99,7 +101,7 @@ def test_suspension_insufficient_cash_and_last_day_edge_cases() -> None:
     dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
     broker = SimBroker({"initial_cash": 10_000.0, "bars": bars})
     bt = CrossSectionalBacktest(broker)
-    results = bt.run(_FixedBuyDay1Strategy(freq="daily"), bars, dates)
+    results = bt.run(_FixedBuyDay1Strategy(freq="daily"), bars, dates, defer_fills=True)
     assert list(bt.nav_series.index) == dates
     # Day 2 suspended -> rejected/unfilled, Day 3 fills -> asset identity still holds
     broker.account.ledger.assert_asset_identity()

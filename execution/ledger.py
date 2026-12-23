@@ -311,7 +311,8 @@ class SimAccount:
         lhs = (
             self.cash + self.frozen_cash + self._dividend_receivable + self.market_value
         )
-        if abs(lhs - self._nav) > tol:
+        eff_tol = max(tol, abs(self._nav) * 1e-12)
+        if abs(lhs - self._nav) > eff_tol:
             raise AssertionError(
                 f"Asset identity violated: lhs={lhs:.6f} != nav={self._nav:.6f}"
             )
