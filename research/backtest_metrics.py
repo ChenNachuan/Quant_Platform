@@ -958,3 +958,42 @@ def evaluate_l2_incremental_ic(
         "delta_t_stat": float(t_diff),
         "n_dates": float(len(diffs)),
     }
+
+
+def evaluate_prediction_coverage(
+    scores_df: pd.DataFrame,
+    targets_df: pd.DataFrame,
+    *,
+    score_col: str = "score",
+    target_col: str = "target",
+) -> dict[str, float]:
+    """Report post-hoc label coverage without re-ranking or mutating scores."""
+    if scores_df.empty:
+        return {
+            "total_predictions": 0.0,
+            "evaluable_predictions": 0.0,
+            "coverage": 0.0,
+        }
+    scores_clean = scores_df[[*_KEYS, score_col]].copy()
+    scores_clean["date"] = pd.to_datetime(scores_clean["date"])
+    valid_scores = scores_clean.loc[
+        pd.to_numeric(scores_clean[score_col], errors="coerce").notna()
+    ]
+    total = len(valid_scores)
+    if total == 0 or targets_df.empty:
+        return {
+            "total_predictions": float(total),
+            "evaluable_predictions": 0.0,
+            "coverage": 0.0,
+        }
+    t_clean = targets_df[[*_KEYS, target_col]].copy()
+    t_clean["date"] = pd.to_datetime(t_clean["date"])
+    t_clean[target_col] = pd.to_numeric(t_clean[target_col], errors="coerce")
+    t_clean = t_clean.dropna(subset=[target_col])
+    joined = valid_scores.merge(t_clean, on=_KEYS, how="inner")
+    evaluable = len(joined)
+    return {
+        "total_predictions": float(total),
+        "evaluable_predictions": float(evaluable),
+        "coverage": float(evaluable / total),
+    }

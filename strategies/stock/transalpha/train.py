@@ -92,20 +92,54 @@ def preprocess_features(
     )
 
 
-def _validate_panel(
-    panel: pd.DataFrame, feature_cols: Iterable[str], target_col: str
+def _validate_feature_panel(
+    panel: pd.DataFrame, feature_cols: Iterable[str]
 ) -> tuple[pd.DataFrame, list[str]]:
     cols = list(feature_cols)
-    required = [*_KEYS, *cols, target_col]
+    required = [*_KEYS, *cols]
     missing = [col for col in required if col not in panel]
     if missing:
         raise ValueError(f"panel is missing columns {missing}")
-    frame = panel[required].copy()
+    extra = [
+        col
+        for col in ("label_available_at", "target")
+        if col in panel.columns and col not in required
+    ]
+    frame = panel[[*required, *extra]].copy()
     frame["date"] = pd.to_datetime(frame["date"])
     if frame.duplicated(_KEYS).any():
         raise ValueError("panel has duplicate (date, ticker) rows")
-    for col in [*cols, target_col]:
+    for col in cols:
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    return frame.dropna(subset=cols), cols
+
+
+def _filter_mature_labeled_rows(
+    frame: pd.DataFrame,
+    target_col: str,
+    *,
+    fit_cutoff: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    if target_col not in frame.columns:
+        raise ValueError(f"panel is missing target column {target_col!r}")
+    out = frame.copy()
+    out[target_col] = pd.to_numeric(out[target_col], errors="coerce")
+    out = out.dropna(subset=[target_col])
+    if "label_available_at" in out.columns and fit_cutoff is not None:
+        avail = pd.to_datetime(out["label_available_at"])
+        out = out.loc[avail <= fit_cutoff]
+    return out
+
+
+def _validate_panel(
+    panel: pd.DataFrame, feature_cols: Iterable[str], target_col: str
+) -> tuple[pd.DataFrame, list[str]]:
+    frame, cols = _validate_feature_panel(panel, feature_cols)
+    if target_col not in panel.columns:
+        raise ValueError(f"panel is missing columns {[target_col]}")
+    frame[target_col] = pd.to_numeric(
+        panel.loc[frame.index, target_col], errors="coerce"
+    )
     return frame.dropna(subset=[*cols, target_col]), cols
 
 
@@ -137,6 +171,26 @@ def _prediction_frame(frame: pd.DataFrame, values: np.ndarray) -> pd.DataFrame:
     )
 
 
+def predict_lightgbm(
+    model: object,
+    panel: pd.DataFrame,
+    feature_cols: Iterable[str],
+    *,
+    prediction_start: str | pd.Timestamp | None = None,
+    prediction_end: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Score a feature panel using a fitted LightGBM model without touching targets."""
+    clean, cols = _validate_feature_panel(panel, feature_cols)
+    pred = clean
+    if prediction_start is not None:
+        pred = pred.loc[pred["date"] >= pd.Timestamp(prediction_start)]
+    if prediction_end is not None:
+        pred = pred.loc[pred["date"] <= pd.Timestamp(prediction_end)]
+    if pred.empty:
+        return pd.DataFrame(columns=[*_KEYS, "score"])
+    return _prediction_frame(pred, model.predict(pred[cols]))
+
+
 def train_lightgbm_baseline(
     panel: pd.DataFrame,
     feature_cols: Iterable[str],
@@ -150,10 +204,13 @@ def train_lightgbm_baseline(
     """Fit a LightGBM regressor strictly before the OOS period and score OOS rows."""
     import lightgbm as lgb
 
-    clean, cols = _validate_panel(panel, feature_cols, target_col)
-    train, pred = _split_panel(clean, train_end, prediction_start)
+    clean_features, cols = _validate_feature_panel(panel, feature_cols)
+    train_raw, pred = _split_panel(clean_features, train_end, prediction_start)
+    boundary = train_raw["date"].max()
+    train = _filter_mature_labeled_rows(train_raw, target_col, fit_cutoff=boundary)
+    if train.empty:
+        raise ValueError("training period contains no mature labeled rows")
     if normalize_target:
-        boundary = train["date"].max()
         train = transform_target(train, target_col, boundary)
     model_params = {"n_estimators": 200, "seed": 7, "verbosity": -1}
     model_params.update(params or {})
@@ -169,6 +226,49 @@ def _normalize_training_targets(
 ) -> pd.DataFrame:
     """Two-sided 2.5% winsorization + per-date z-score on fitting rows only."""
     return transform_target(frame, target_col, boundary)
+
+
+def score_transalpha(
+    model: TransAlphaModel,
+    panel: pd.DataFrame,
+    feature_cols: Iterable[str],
+    *,
+    seq_len: int = 20,
+    prediction_start: str | pd.Timestamp | None = None,
+    prediction_end: str | pd.Timestamp | None = None,
+    device: object | None = None,
+) -> pd.DataFrame:
+    """Score a feature panel using a fitted TransAlphaModel without touching targets."""
+    import torch
+
+    from research.ml.transalpha import CrossSectionalSequenceDataset
+
+    clean_features, cols = _validate_feature_panel(panel, feature_cols)
+    pred_dataset = CrossSectionalSequenceDataset(
+        clean_features, cols, target_col=None, seq_len=seq_len, require_target=False
+    )
+    indices = list(range(len(pred_dataset)))
+    if prediction_start is not None:
+        ps = pd.Timestamp(prediction_start)
+        indices = [i for i in indices if pred_dataset.dates[i] >= ps]
+    if prediction_end is not None:
+        pe = pd.Timestamp(prediction_end)
+        indices = [i for i in indices if pred_dataset.dates[i] <= pe]
+    if not indices:
+        return pd.DataFrame(columns=[*_KEYS, "score"])
+    target_device = device if device is not None else next(model.parameters()).device
+    result_rows: list[tuple[pd.Timestamp, str, float]] = []
+    model.eval()
+    with torch.no_grad():
+        for idx in indices:
+            day, tickers, x_b, _ = pred_dataset.get_batch(idx)
+            scores = model(x_b.to(target_device)).reshape(-1).cpu().numpy()
+            result_rows.extend(
+                (day, str(ticker), float(score))
+                for ticker, score in zip(tickers, scores, strict=True)
+            )
+    result = pd.DataFrame(result_rows, columns=[*_KEYS, "score"])
+    return result.sort_values(_KEYS, kind="mergesort").reset_index(drop=True)
 
 
 def train_transalpha(
@@ -208,43 +308,51 @@ def train_transalpha(
         raise ValueError("invalid TransAlpha hyperparameters")
     if decay_half_life < 1 or early_stopping_patience < 1:
         raise ValueError("decay_half_life and early_stopping_patience must be positive")
-    clean, cols = _validate_panel(panel, feature_cols, target_col)
-    train, _ = _split_panel(clean, train_end, prediction_start)
-    boundary = train["date"].max()
+    clean_features, cols = _validate_feature_panel(panel, feature_cols)
+    train_raw, _ = _split_panel(clean_features, train_end, prediction_start)
+    boundary = train_raw["date"].max()
     if (val_start is None) != (val_end is None):
         raise ValueError("val_start and val_end must be provided together")
-    val_mask = pd.Series(False, index=clean.index)
+    val_mask = pd.Series(False, index=clean_features.index)
     fit_boundary = boundary
     if val_start is not None and val_end is not None:
         v_start, v_end = pd.Timestamp(val_start), pd.Timestamp(val_end)
         if v_end < v_start:
             raise ValueError("val_end must be on or after val_start")
-        val_mask = clean["date"].between(v_start, v_end)
+        val_mask = clean_features["date"].between(v_start, v_end)
         fit_boundary = max(boundary, v_end)
-    train_dates = set(train.loc[~val_mask.loc[train.index], "date"])
-    val_dates = set(clean.loc[val_mask, "date"])
+    train_dates = set(train_raw.loc[~val_mask.loc[train_raw.index], "date"])
+    val_dates = set(clean_features.loc[val_mask, "date"])
     if not train_dates:
         raise ValueError("training period contains no rows after validation split")
 
+    fit_frame = _filter_mature_labeled_rows(
+        clean_features.loc[clean_features["date"] <= fit_boundary],
+        target_col,
+        fit_cutoff=fit_boundary,
+    )
     if normalize_target:
-        clean = _normalize_training_targets(clean, target_col, fit_boundary)
+        fit_frame = _normalize_training_targets(fit_frame, target_col, fit_boundary)
 
     import torch
 
     from research.ml.transalpha import CrossSectionalSequenceDataset
 
     dataset = CrossSectionalSequenceDataset(
-        clean, cols, target_col=target_col, seq_len=seq_len
+        fit_frame, cols, target_col=target_col, seq_len=seq_len, require_target=True
+    )
+    pred_dataset = CrossSectionalSequenceDataset(
+        clean_features, cols, target_col=None, seq_len=seq_len, require_target=False
     )
     train_indices = [i for i, d in enumerate(dataset.dates) if d in train_dates]
     val_indices = [i for i, d in enumerate(dataset.dates) if d in val_dates]
-    pred_indices = [i for i, d in enumerate(dataset.dates) if d > fit_boundary]
+    pred_indices = [i for i, d in enumerate(pred_dataset.dates) if d > fit_boundary]
     if prediction_start is not None:
         ps = pd.Timestamp(prediction_start)
-        pred_indices = [i for i in pred_indices if dataset.dates[i] >= ps]
+        pred_indices = [i for i in pred_indices if pred_dataset.dates[i] >= ps]
     if prediction_end is not None:
         pe = pd.Timestamp(prediction_end)
-        pred_indices = [i for i in pred_indices if dataset.dates[i] <= pe]
+        pred_indices = [i for i in pred_indices if pred_dataset.dates[i] <= pe]
 
     if not train_indices or not pred_indices:
         raise ValueError(
@@ -333,7 +441,7 @@ def train_transalpha(
     model.eval()
     with torch.no_grad():
         for idx in pred_indices:
-            day, tickers, x_b, _ = dataset.get_batch(idx)
+            day, tickers, x_b, _ = pred_dataset.get_batch(idx)
             scores = model(x_b.to(device)).reshape(-1).cpu().numpy()
             result_rows.extend(
                 (day, str(ticker), float(score))
@@ -375,7 +483,7 @@ def run_walk_forward_transalpha(
     """Fit one leakage-safe TransAlpha model per fold and concatenate OOS scores."""
     import time
 
-    clean, _ = _validate_panel(panel, feature_cols, target_col)
+    clean, _ = _validate_feature_panel(panel, feature_cols)
     folds = build_walk_forward_folds(
         clean["date"].unique(),
         train_years=train_years,

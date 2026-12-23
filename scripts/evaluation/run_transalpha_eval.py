@@ -29,6 +29,7 @@ from research.backtest_metrics import (  # noqa: E402
     deflated_sharpe_ratio,
     evaluate_buffered_portfolio,
     evaluate_index_enhancement_backtest,
+    evaluate_prediction_coverage,
     evaluate_pure_alpha_ic,
     evaluate_stratified_ic,
     run_rebalance_grid,
@@ -195,6 +196,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         ic_summary[label] = {
             "raw_all_a": raw_ic,
+            "coverage": evaluate_prediction_coverage(aligned[v], targets),
             "pure_all_a": pure_ic["All-A"],
             "pure_by_year": {
                 yr: data["All-A"]

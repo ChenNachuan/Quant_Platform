@@ -596,8 +596,10 @@ class CrossSectionalSequenceDataset(Dataset[tuple[Tensor, Tensor]]):
         self,
         panel: pd.DataFrame,
         feature_cols: Sequence[str],
-        target_col: str,
+        target_col: str | None = None,
         seq_len: int = 20,
+        *,
+        require_target: bool | None = None,
     ) -> None:
         if seq_len <= 0:
             raise ValueError("seq_len must be positive")
@@ -606,7 +608,14 @@ class CrossSectionalSequenceDataset(Dataset[tuple[Tensor, Tensor]]):
         self.feature_cols = list(feature_cols)
         self.target_col = target_col
         self.seq_len = seq_len
-        required = ["date", "ticker", *self.feature_cols, target_col]
+        need_target = (
+            (target_col is not None) if require_target is None else bool(require_target)
+        )
+        if need_target and target_col is None:
+            raise ValueError("target_col must be provided when require_target=True")
+        required = ["date", "ticker", *self.feature_cols]
+        if need_target and target_col is not None:
+            required.append(target_col)
         missing = [column for column in required if column not in panel.columns]
         if missing:
             raise ValueError(f"panel is missing columns {missing}")
@@ -640,7 +649,8 @@ class CrossSectionalSequenceDataset(Dataset[tuple[Tensor, Tensor]]):
         )
         targ_grid = np.full((len(dates), len(tickers)), np.nan, dtype=np.float32)
         feat_grid[d_idx, t_idx] = frame[self.feature_cols].to_numpy(dtype=np.float32)
-        targ_grid[d_idx, t_idx] = frame[target_col].to_numpy(dtype=np.float32)
+        if need_target and target_col is not None:
+            targ_grid[d_idx, t_idx] = frame[target_col].to_numpy(dtype=np.float32)
         self._feat_grid = feat_grid
         self._targ_grid = targ_grid
 
@@ -652,7 +662,9 @@ class CrossSectionalSequenceDataset(Dataset[tuple[Tensor, Tensor]]):
 
         for offset in range(len(dates) - seq_len + 1):
             end_index = offset + seq_len - 1
-            mask = win_valid[offset] & np.isfinite(targ_grid[end_index])
+            mask = win_valid[offset]
+            if need_target:
+                mask = mask & np.isfinite(targ_grid[end_index])
             if mask.any():
                 self.dates.append(dates[end_index])
                 self.tickers_per_date.append(tickers_arr[mask].tolist())
