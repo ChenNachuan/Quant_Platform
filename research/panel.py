@@ -7,7 +7,7 @@ from typing import Iterable
 import pandas as pd
 
 from factor_library.universe import UniverseConfig, UniverseFilter
-from research.labeling import forward_open_return
+from research.labeling import build_forward_open_labels
 from research.post_processor import PostProcessor, neutralize
 
 _KEYS = ["date", "ticker"]
@@ -123,8 +123,17 @@ def build_modeling_frame(
     cols = list(feature_cols)
     bars = bars_daily.copy()
     bars["date"] = pd.to_datetime(bars["date"])
-    labels = bars[_KEYS].copy()
-    labels[target_col] = forward_open_return(bars, horizon=horizon).to_numpy()
+    labels = build_forward_open_labels(bars, horizon=horizon)[
+        [
+            *_KEYS,
+            "decision_time",
+            "entry_time",
+            "label_end_time",
+            "label_available_at",
+            "label_status",
+            "target",
+        ]
+    ].rename(columns={"target": target_col})
 
     frame = features.copy()
     frame["date"] = pd.to_datetime(frame["date"])
