@@ -92,17 +92,18 @@ def run_backtest_comparison(
     if len(dates) < 2:
         raise ValueError("backtest requires at least two trading dates")
 
-    def run(scores: pd.DataFrame) -> tuple[list[dict], SimBroker]:
+    def run(scores: pd.DataFrame) -> tuple[list[dict], SimBroker, pd.Series]:
         broker = SimBroker(
             {"initial_cash": initial_cash, "bars": work_bars, "risk": risk or {}}
         )
         strategy = TransAlphaTopKStrategy(
             scores, top_k=top_k, rebalance_freq=rebalance_freq
         )
-        return CrossSectionalBacktest(broker).run(strategy, work_bars, dates), broker
+        bt = CrossSectionalBacktest(broker)
+        return bt.run(strategy, work_bars, dates), broker, bt.nav_series
 
-    lgbm_results, lgbm_broker = run(lightgbm_scores)
-    trans_results, trans_broker = run(transalpha_scores)
+    lgbm_results, lgbm_broker, lgbm_nav = run(lightgbm_scores)
+    trans_results, trans_broker, trans_nav = run(transalpha_scores)
     return {
         "lightgbm": summarize_backtest(
             lgbm_results,
@@ -111,6 +112,7 @@ def run_backtest_comparison(
             dates,
             initial_cash,
             price_convention=price_convention,
+            nav_series=lgbm_nav,
         ),
         "transalpha": summarize_backtest(
             trans_results,
@@ -119,6 +121,7 @@ def run_backtest_comparison(
             dates,
             initial_cash,
             price_convention=price_convention,
+            nav_series=trans_nav,
         ),
     }
 

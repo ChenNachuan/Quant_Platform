@@ -64,47 +64,72 @@ class CrossSectionalBacktest:
 
     def __init__(self, broker):
         self._broker = broker
+        self.nav_series: pd.Series = pd.Series(dtype="float64")
 
     def run(
         self,
         strategy: BaseCrossStrategy,
         bars: pd.DataFrame,
         dates: list[date],
+        *,
+        corporate_actions: list | None = None,
     ) -> list[dict]:
-        """按 ``strategy.rebalance_freq`` 在 *dates* 上运行回测，返回每日 ``{"date", "weights", "orders", "fills"}`` 记录。"""
+        """按每个交易日推进估值与公司行动，调仓频率独立于估值频率。"""
         freq = strategy.rebalance_freq
-        rebalance_days = _select_rebalance_dates(dates, freq)
+        rebalance_set = set(_select_rebalance_dates(dates, freq))
+        actions = corporate_actions or []
 
         results: list[dict] = []
-        for day in rebalance_days:
-            # 下单前按当日收盘价市值重估持仓，确保净值实时准确
+        nav_by_date: dict[date, float] = {}
+        pending_orders: list[dict] = []
+        pending_decision_day: date | None = None
+        pending_weights: dict[str, float] = {}
+
+        for idx, day in enumerate(dates):
+            if pending_orders:
+                if hasattr(self._broker, "fill_date"):
+                    self._broker.fill_date = day
+                if (
+                    hasattr(self._broker, "decision_date")
+                    and pending_decision_day is not None
+                ):
+                    self._broker.decision_date = pending_decision_day
+                fills = self._broker.submit_orders(pending_orders)
+                results.append(
+                    {
+                        "date": pending_decision_day,
+                        "fill_date": day,
+                        "weights": pending_weights,
+                        "orders": pending_orders,
+                        "fills": fills,
+                    }
+                )
+                pending_orders = []
+                pending_decision_day = None
+                pending_weights = {}
+
+            ledger = getattr(getattr(self._broker, "account", None), "ledger", None)
+            if ledger is not None and hasattr(ledger, "apply_corporate_action"):
+                for ca in actions:
+                    ledger.apply_corporate_action(ca, day=day)
+
             _mark_to_market(self._broker, bars, day)
+            if hasattr(self._broker, "get_nav"):
+                nav_by_date[day] = float(self._broker.get_nav())
+            if ledger is not None and hasattr(ledger, "assert_asset_identity"):
+                ledger.assert_asset_identity()
 
-            account = _BrokerAccount(self._broker)
-            positions = _extract_positions(self._broker)
+            if day in rebalance_set and idx + 1 < len(dates):
+                account = _BrokerAccount(self._broker)
+                positions = _extract_positions(self._broker)
+                weights = strategy.on_rebalance(day, bars, positions, account)
+                target_df = _weights_frame(weights)
+                orders = generate_orders(target_df, account, account.nav, bars, day)
+                pending_orders = orders
+                pending_decision_day = day
+                pending_weights = weights
 
-            # 策略仅返回目标权重
-            weights = strategy.on_rebalance(day, bars, positions, account)
-
-            # 委托 T3 生成订单
-            target_df = _weights_frame(weights)
-            orders = generate_orders(target_df, account, account.nav, bars, day)
-
-            # 提交前将撮合时钟推进至下一交易日（T+1）
-            _advance_fill_clock(self._broker, day, dates)
-
-            # 经由 broker 统一完成撮合与账本更新
-            fills = self._broker.submit_orders(orders)
-
-            results.append(
-                {
-                    "date": day,
-                    "weights": weights,
-                    "orders": orders,
-                    "fills": fills,
-                }
-            )
-
+        self.nav_series = pd.Series(nav_by_date, dtype="float64")
         return results
 
 

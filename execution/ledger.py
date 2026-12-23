@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, date
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 
 from core.types import (
@@ -26,23 +27,27 @@ logger = logging.getLogger(__name__)
 
 LEGAL_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
     OrderStatus.CREATED: frozenset({OrderStatus.SUBMITTED}),
-    OrderStatus.SUBMITTED: frozenset({
-        OrderStatus.PARTIAL,
-        OrderStatus.FILLED,
-        OrderStatus.CANCELLED,
-        OrderStatus.REJECTED,
-    }),
+    OrderStatus.SUBMITTED: frozenset(
+        {
+            OrderStatus.PARTIAL,
+            OrderStatus.FILLED,
+            OrderStatus.CANCELLED,
+            OrderStatus.REJECTED,
+        }
+    ),
     OrderStatus.PARTIAL: frozenset({OrderStatus.FILLED, OrderStatus.CANCELLED}),
     OrderStatus.FILLED: frozenset(),
     OrderStatus.CANCELLED: frozenset(),
     OrderStatus.REJECTED: frozenset(),
 }
 
-TERMINAL_STATES: frozenset[OrderStatus] = frozenset({
-    OrderStatus.FILLED,
-    OrderStatus.CANCELLED,
-    OrderStatus.REJECTED,
-})
+TERMINAL_STATES: frozenset[OrderStatus] = frozenset(
+    {
+        OrderStatus.FILLED,
+        OrderStatus.CANCELLED,
+        OrderStatus.REJECTED,
+    }
+)
 
 
 class IllegalTransition(ValueError):
@@ -130,9 +135,7 @@ def release_frozen(order: Order, account: Account) -> None:
         )
     refund = order.frozen_cash
     if refund < 0:
-        raise ValueError(
-            f"{order.order_id}: negative frozen balance ({refund:.2f})"
-        )
+        raise ValueError(f"{order.order_id}: negative frozen balance ({refund:.2f})")
     account.cash += refund
     account.frozen_cash -= refund
     order.frozen_cash = 0.0
@@ -141,20 +144,22 @@ def release_frozen(order: Order, account: Account) -> None:
 # --- 事件日志（每日追加写 Parquet） ---
 
 #: 需持久化至 Parquet 的事件类型（排除 BAR 行情与仅日终快照的 ACCOUNT_UPDATE）
-PERSIST_TYPES: frozenset[EventType] = frozenset({
-    EventType.SESSION_START,
-    EventType.SESSION_END,
-    EventType.DAY_START,
-    EventType.DAY_END,
-    EventType.SIGNAL,
-    EventType.PORTFOLIO,
-    EventType.ORDER_CREATED,
-    EventType.ORDER_REJECTED,
-    EventType.ORDER_FILLED,
-    EventType.ORDER_CANCELLED,
-    EventType.TRADE,
-    EventType.POSITION_UPDATE,
-})
+PERSIST_TYPES: frozenset[EventType] = frozenset(
+    {
+        EventType.SESSION_START,
+        EventType.SESSION_END,
+        EventType.DAY_START,
+        EventType.DAY_END,
+        EventType.SIGNAL,
+        EventType.PORTFOLIO,
+        EventType.ORDER_CREATED,
+        EventType.ORDER_REJECTED,
+        EventType.ORDER_FILLED,
+        EventType.ORDER_CANCELLED,
+        EventType.TRADE,
+        EventType.POSITION_UPDATE,
+    }
+)
 
 
 class Journal:
@@ -247,11 +252,24 @@ def _safe_json(obj) -> str:
 # --- 内存账本：账户与持仓记账 ---
 
 
+@dataclass(frozen=True)
+class CorporateAction:
+    """Point-in-time corporate action with distinct record, ex, and payout dates."""
+
+    action_id: str
+    ticker: str
+    record_date: date
+    ex_date: date
+    payout_date: date | None = None
+    cash_dividend_per_share: float = 0.0
+    split_ratio: float = 1.0
+
+
 class SimAccount:
     """模拟账户账本：独立追踪净值（NAV）与持仓。
 
     ``nav`` 随费用与盯市盈亏增量独立更新，而非由组件求和派生，
-    因此恒等式 ``cash + frozen + Σ market_value == nav`` 可用于交叉校验结算一致性。
+    因此恒等式 ``cash + frozen + dividend_receivable + Σ market_value == nav`` 可用于交叉校验结算一致性。
     """
 
     def __init__(self, cash: float, account_id: str = "sim"):
@@ -262,6 +280,10 @@ class SimAccount:
         )
         self._positions: dict[str, Position] = {}  # ticker -> Position
         self._nav = cash  # 独立追踪的运行净值
+        self._dividend_receivable: float = 0.0
+        self._ca_recorded_qty: dict[str, int] = {}
+        self._ca_pending_receivables: dict[str, float] = {}
+        self._ca_applied: set[tuple[str, str]] = set()
 
     @property
     def cash(self) -> float:
@@ -272,6 +294,10 @@ class SimAccount:
         return self._account.frozen_cash
 
     @property
+    def dividend_receivable(self) -> float:
+        return self._dividend_receivable
+
+    @property
     def market_value(self) -> float:
         return sum(p.market_value for p in self._positions.values())
 
@@ -279,6 +305,74 @@ class SimAccount:
     def nav(self) -> float:
         """独立追踪的账本净值（非 cash + market_value 派生）。"""
         return self._nav
+
+    def assert_asset_identity(self, tol: float = 1e-6) -> None:
+        """Verify ``cash + frozen + dividend_receivable + market_value == nav``."""
+        lhs = (
+            self.cash + self.frozen_cash + self._dividend_receivable + self.market_value
+        )
+        if abs(lhs - self._nav) > tol:
+            raise AssertionError(
+                f"Asset identity violated: lhs={lhs:.6f} != nav={self._nav:.6f}"
+            )
+
+    def apply_corporate_action(self, action: CorporateAction, *, day: date) -> float:
+        """Apply record / ex-dividend+split / payout phases idempotently on *day*."""
+        if action.split_ratio <= 0:
+            raise ValueError("split_ratio must be positive")
+        equity_delta = 0.0
+
+        if day == action.record_date:
+            key = (action.action_id, "record")
+            if key not in self._ca_applied:
+                self._ca_applied.add(key)
+                pos = self._positions.get(action.ticker)
+                self._ca_recorded_qty[action.action_id] = (
+                    int(pos.quantity) if pos is not None else 0
+                )
+
+        if day == action.ex_date:
+            key = (action.action_id, "ex")
+            if key not in self._ca_applied:
+                self._ca_applied.add(key)
+                pos = self._positions.get(action.ticker)
+                eligible_qty = self._ca_recorded_qty.get(
+                    action.action_id, int(pos.quantity) if pos is not None else 0
+                )
+                if eligible_qty > 0:
+                    if action.split_ratio != 1.0 and pos is not None:
+                        pos.quantity = int(round(pos.quantity * action.split_ratio))
+                        pos.avg_cost = float(pos.avg_cost / action.split_ratio)
+                    div_amt = float(eligible_qty) * float(
+                        action.cash_dividend_per_share
+                    )
+                    if div_amt > 0.0:
+                        payout_d = (
+                            action.payout_date
+                            if action.payout_date is not None
+                            else action.ex_date
+                        )
+                        if payout_d <= action.ex_date:
+                            self._account.cash += div_amt
+                        else:
+                            self._dividend_receivable += div_amt
+                            self._ca_pending_receivables[action.action_id] = div_amt
+                        self._nav += div_amt
+                        equity_delta += div_amt
+
+        payout_d = (
+            action.payout_date if action.payout_date is not None else action.ex_date
+        )
+        if day == payout_d and payout_d > action.ex_date:
+            key = (action.action_id, "payout")
+            if key not in self._ca_applied:
+                self._ca_applied.add(key)
+                amt = self._ca_pending_receivables.pop(action.action_id, 0.0)
+                if amt > 0.0:
+                    self._dividend_receivable -= amt
+                    self._account.cash += amt
+
+        return equity_delta
 
     @property
     def account(self) -> Account:
@@ -302,11 +396,16 @@ class SimAccount:
         self._nav += market_value - old_mv
 
     def update_position(
-        self, ticker: str, quantity: int, avg_cost: float,
+        self,
+        ticker: str,
+        quantity: int,
+        avg_cost: float,
         market_value: float = 0.0,
     ) -> None:
         """创建或更新持仓，并按市值变化量同步调整追踪净值。"""
-        old_mv = self._positions[ticker].market_value if ticker in self._positions else 0.0
+        old_mv = (
+            self._positions[ticker].market_value if ticker in self._positions else 0.0
+        )
         self._positions[ticker] = Position(
             portfolio_id=self._account.account_id,
             ticker=ticker,
@@ -328,7 +427,8 @@ class SimAccount:
             if ticker in self._positions:
                 pos = self._positions[ticker]
                 mark_price = (
-                    pos.market_value / pos.quantity if pos.quantity > 0
+                    pos.market_value / pos.quantity
+                    if pos.quantity > 0
                     else trade.fill_price
                 )
                 total_qty = pos.quantity + trade.filled_qty
@@ -351,7 +451,8 @@ class SimAccount:
             if ticker in self._positions:
                 pos = self._positions[ticker]
                 mark_price = (
-                    pos.market_value / pos.quantity if pos.quantity > 0
+                    pos.market_value / pos.quantity
+                    if pos.quantity > 0
                     else trade.fill_price
                 )
                 # 按盯市价等比例扣减市值，成交价差计入已实现盈亏

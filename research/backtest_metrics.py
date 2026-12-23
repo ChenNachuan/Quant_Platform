@@ -153,10 +153,44 @@ def summarize_backtest(
     initial_cash: float,
     *,
     price_convention: Literal["open", "close"] = "open",
+    nav_series: pd.Series | None = None,
 ) -> dict[str, float]:
-    """Summarize backtest performance with unified return/risk price convention."""
-    path = price_return_path(results, bars, dates, price_convention=price_convention)
+    """Summarize backtest performance from the unified actual account NAV series.
+
+    When *nav_series* is provided (standard P05 path), ``total_return``,
+    ``annualized_return``, ``volatility``, ``sharpe``, and ``max_drawdown`` are
+    all derived strictly from that single account NAV sequence. The theoretical
+    ``price_return_path`` is retained only as a fallback/research diagnostic.
+    """
     broker_total_return = float(broker.get_nav() / initial_cash - 1.0)  # type: ignore[attr-defined]
+    if nav_series is not None and not nav_series.dropna().empty:
+        nav = nav_series.dropna().astype("float64")
+        total_return = float(nav.iloc[-1] / initial_cash - 1.0)
+        periods = max(len(nav) - 1, 1)
+        annualized = (
+            (1.0 + total_return) ** (252.0 / periods) - 1.0
+            if total_return > -1.0
+            else -1.0
+        )
+        daily = nav.pct_change().dropna()
+        volatility = float(daily.std(ddof=1)) if len(daily) > 1 else float("nan")
+        sharpe = (
+            float(daily.mean() / volatility * np.sqrt(252.0))
+            if volatility and np.isfinite(volatility) and volatility > 0
+            else float("nan")
+        )
+        drawdown = nav / nav.cummax() - 1.0
+        return {
+            "total_return": float(total_return),
+            "broker_total_return": float(broker_total_return),
+            "annualized_return": float(annualized),
+            "volatility": float(volatility),
+            "sharpe": sharpe,
+            "max_drawdown": float(drawdown.min()) if not drawdown.empty else 0.0,
+            "turnover": turnover_from_results(results),
+        }
+
+    path = price_return_path(results, bars, dates, price_convention=price_convention)
     path_total_return = float(path.iloc[-1] - 1.0) if not path.empty else 0.0
     total_return = (
         path_total_return if price_convention == "open" else broker_total_return
@@ -177,6 +211,7 @@ def summarize_backtest(
         "total_return": float(total_return),
         "broker_total_return": float(broker_total_return),
         "annualized_return": float(annualized),
+        "volatility": float(volatility),
         "sharpe": sharpe,
         "max_drawdown": float(drawdown.min()) if not drawdown.empty else 0.0,
         "turnover": turnover_from_results(results),
