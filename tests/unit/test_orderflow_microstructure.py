@@ -135,9 +135,29 @@ def test_py_event_array_alignment() -> None:
     assert len(arr) == len(df)
 
 
+def _make_synthetic_trades() -> pd.DataFrame:
+    """Construct unique continuous-session trades matching _make_synthetic_events()."""
+    rows = []
+    for k in range(20):
+        ts = (93_000_000 + (k // 2) * 100_000 + (k % 2) * 10_000 + 3_000) * 1_000_000
+        rows.append(
+            {
+                "trade_date": pd.Timestamp("2025-01-02"),
+                "ticker": "000001.SZ",
+                "exchange_trade_key": str(k + 1),
+                "timestamp": ts,
+                "price": 100_100,
+                "volume": 200,
+                "aggressor_side": 1,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def test_compute_16_microstructure_factors() -> None:
     df = _make_synthetic_events()
-    out = compute_daily_microstructure_from_events(df)
+    trades = _make_synthetic_trades()
+    out = compute_daily_microstructure_from_events(df, trades=trades)
     assert len(out) == 1
     for col in MICROSTRUCTURE_FACTOR_NAMES:
         assert col in out.columns
@@ -152,15 +172,23 @@ def test_compute_16_microstructure_factors() -> None:
 
 def test_factor_abc_wrappers() -> None:
     df = _make_synthetic_events()
-    for cls, expected_name in (
-        (LobObiL1Mean, "lob_obi_l1_mean"),
-        (L2CancelRatio, "l2_cancel_ratio"),
-        (L2Vpin, "l2_vpin"),
-        (L2ActiveBuyRatio, "l2_active_buy_ratio"),
+    trades = _make_synthetic_trades()
+    for cls, expected_name, expected_deps in (
+        (LobObiL1Mean, "lob_obi_l1_mean", ["cn_stock_orderflow_events"]),
+        (L2CancelRatio, "l2_cancel_ratio", ["cn_stock_orderflow_events"]),
+        (L2Vpin, "l2_vpin", ["cn_stock_orderflow_events", "cn_stock_orderflow_trades"]),
+        (
+            L2ActiveBuyRatio,
+            "l2_active_buy_ratio",
+            ["cn_stock_orderflow_events", "cn_stock_orderflow_trades"],
+        ),
     ):
         fac = cls()
-        assert fac.depends_on() == ["cn_stock_orderflow_events"]
-        res = fac.compute({"cn_stock_orderflow_events": df})
+        assert fac.version == "2.0"
+        assert fac.depends_on() == expected_deps
+        res = fac.compute(
+            {"cn_stock_orderflow_events": df, "cn_stock_orderflow_trades": trades}
+        )
         assert list(res.columns) == ["date", "ticker", expected_name]
         assert len(res) == 1
         assert np.isfinite(res[expected_name].iloc[0])

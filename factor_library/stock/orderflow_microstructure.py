@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from typing import Sequence
+from typing import Literal, Sequence
 
 import numpy as np
 import pandas as pd
@@ -25,6 +25,15 @@ from research.factor.interface import Factor
 
 # 大单阈值：20 万元 = 200,000 元 * 10,000（定点价格单位为万分之一元）
 _LARGE_ORDER_AMOUNT_FIXED = 2_000_000_000
+MICROSTRUCTURE_FACTOR_VERSION: str = "2.0"
+_TRADE_DEPENDENT_FACTORS: frozenset[str] = frozenset(
+    {
+        "l2_vpin",
+        "l2_active_buy_ratio",
+        "l2_large_order_imbalance",
+        "l2_kyle_lambda",
+    }
+)
 
 MICROSTRUCTURE_FACTOR_NAMES: tuple[str, ...] = (
     "lob_obi_l1_mean",
@@ -67,9 +76,7 @@ def _continuous_mask(ts_ns: np.ndarray) -> np.ndarray:
 
 def _compute_lob_metrics(snaps: np.ndarray) -> dict[str, float]:
     """从 C++ ``BookSnapshot`` 结构化数组计算 10 个日频盘口因子。"""
-    out: dict[str, float] = {
-        k: np.nan for k in MICROSTRUCTURE_FACTOR_NAMES[:10]
-    }
+    out: dict[str, float] = {k: np.nan for k in MICROSTRUCTURE_FACTOR_NAMES[:10]}
     if len(snaps) == 0:
         return out
 
@@ -144,27 +151,60 @@ def _compute_vpin(
     exec_vol: np.ndarray,
     exec_side: np.ndarray,
     n_buckets: int = 50,
+    *,
+    bucket_volume: float | None = None,
+    rolling_window: int | None = None,
 ) -> float:
-    """按等成交量桶计算 VPIN（Easley et al., 2012）。"""
+    """按等成交量桶（支持跨桶精确拆分）计算 VPIN（Easley et al., 2012）。"""
     total_vol = float(np.sum(exec_vol))
-    if total_vol <= 0.0 or len(exec_vol) < 2:
+    if total_vol <= 0.0 or len(exec_vol) < 1:
         return np.nan
-    bucket_size = total_vol / float(n_buckets)
+    bucket_size = (
+        float(bucket_volume)
+        if bucket_volume is not None and bucket_volume > 0.0
+        else total_vol / float(n_buckets)
+    )
     if bucket_size <= 0.0:
         return np.nan
 
-    cum_vol = np.cumsum(exec_vol, dtype=np.float64)
-    bucket_ids = np.minimum((cum_vol / bucket_size).astype(np.int64), n_buckets - 1)
-    buy_vol = np.where(exec_side == _SIDE_BUY, exec_vol, 0.0)
-    sell_vol = np.where(exec_side == _SIDE_SELL, exec_vol, 0.0)
+    imbalances: list[float] = []
+    cur_buy = 0.0
+    cur_sell = 0.0
+    cur_fill = 0.0
+    eps = 1e-9
 
-    b_buy = np.bincount(bucket_ids, weights=buy_vol, minlength=n_buckets)
-    b_sell = np.bincount(bucket_ids, weights=sell_vol, minlength=n_buckets)
-    b_tot = b_buy + b_sell
-    non_empty = b_tot > 0.0
-    if not np.any(non_empty):
+    for vol_i, side_i in zip(exec_vol, exec_side, strict=True):
+        rem = float(vol_i)
+        if rem <= 0.0:
+            continue
+        is_buy = int(side_i) == _SIDE_BUY
+        is_sell = int(side_i) == _SIDE_SELL
+        while rem > eps:
+            space = bucket_size - cur_fill
+            take = rem if rem < space else space
+            if is_buy:
+                cur_buy += take
+            elif is_sell:
+                cur_sell += take
+            cur_fill += take
+            rem -= take
+            if cur_fill >= bucket_size - eps:
+                imbalances.append(abs(cur_buy - cur_sell) / bucket_size)
+                cur_buy = 0.0
+                cur_sell = 0.0
+                cur_fill = 0.0
+
+    if not imbalances and cur_fill > eps:
+        imbalances.append(abs(cur_buy - cur_sell) / cur_fill)
+    if not imbalances:
         return np.nan
-    return float(np.mean(np.abs(b_buy[non_empty] - b_sell[non_empty]) / b_tot[non_empty]))
+    if (
+        rolling_window is not None
+        and rolling_window > 0
+        and len(imbalances) > rolling_window
+    ):
+        imbalances = imbalances[-rolling_window:]
+    return float(np.mean(imbalances))
 
 
 def _compute_kyle_lambda(
@@ -195,7 +235,9 @@ def _compute_kyle_lambda(
 
     exec_min = _timestamp_ns_to_day_ms(exec_ts) // 60_000
     pos = np.searchsorted(ret_mins, exec_min)
-    matched = (pos < len(ret_mins)) & (ret_mins[np.minimum(pos, len(ret_mins) - 1)] == exec_min)
+    matched = (pos < len(ret_mins)) & (
+        ret_mins[np.minimum(pos, len(ret_mins) - 1)] == exec_min
+    )
     if not np.any(matched):
         return np.nan
     flow_per_min = np.bincount(
@@ -225,13 +267,22 @@ def compute_ticker_day_microstructure(
     event_type: np.ndarray,
     side: np.ndarray,
     *,
+    trades: pd.DataFrame | None = None,
+    on_missing_trades: Literal["raise", "nan", "legacy_events"] = "raise",
     oe_module=None,
     snapshot_interval_ms: int = 3_000,
     tick_size: int = 100,
     vpin_buckets: int = 50,
+    vpin_bucket_volume: float | None = None,
+    vpin_rolling_window: int | None = None,
     large_order_amount_fixed: int = _LARGE_ORDER_AMOUNT_FIXED,
 ) -> dict[str, float]:
-    """对单只股票单日的事件数组运行 C++ LOB 重建并提取 16 维微观结构特征。"""
+    """对单只股票单日的事件数组运行 C++ LOB 重建并提取 16 维微观结构特征（v2 强制使用唯一成交）。"""
+    if trades is None and on_missing_trades == "raise":
+        raise ValueError(
+            "v2 microstructure trade factors require unique trades; "
+            "pass trades=... or on_missing_trades='nan'"
+        )
     oe = oe_module if oe_module is not None else import_orderflow_engine()
     arr = events_arrays_to_py_array(
         timestamp, seq, order_id, price, volume, event_type, side
@@ -248,39 +299,61 @@ def compute_ticker_day_microstructure(
         metrics[k] = np.nan
 
     cont = _continuous_mask(arr["timestamp"])
-    if not np.any(cont):
-        return metrics
+    if np.any(cont):
+        ev_c = arr["type"][cont]
+        sd_c = arr["side"][cont]
+        vol_c = arr["volume"][cont].astype(np.float64)
 
-    ts_c = arr["timestamp"][cont]
-    ev_c = arr["type"][cont]
-    sd_c = arr["side"][cont]
-    px_c = arr["price"][cont].astype(np.float64)
-    vol_c = arr["volume"][cont].astype(np.float64)
+        n_add = int(np.sum(ev_c == _EVENT_ADD))
+        cancel_mask = ev_c == _EVENT_CANCEL
+        n_cancel = int(np.sum(cancel_mask))
+        if n_add > 0:
+            metrics["l2_cancel_ratio"] = float(n_cancel / n_add)
 
-    n_add = int(np.sum(ev_c == _EVENT_ADD))
-    cancel_mask = ev_c == _EVENT_CANCEL
-    n_cancel = int(np.sum(cancel_mask))
-    if n_add > 0:
-        metrics["l2_cancel_ratio"] = float(n_cancel / n_add)
+        if n_cancel > 0:
+            c_vol = vol_c[cancel_mask]
+            c_side = sd_c[cancel_mask]
+            c_buy = float(np.sum(c_vol[c_side == _SIDE_BUY]))
+            c_sell = float(np.sum(c_vol[c_side == _SIDE_SELL]))
+            c_tot = c_buy + c_sell
+            if c_tot > 0.0:
+                metrics["l2_cancel_imbalance"] = float((c_buy - c_sell) / c_tot)
 
-    if n_cancel > 0:
-        c_vol = vol_c[cancel_mask]
-        c_side = sd_c[cancel_mask]
-        c_buy = float(np.sum(c_vol[c_side == _SIDE_BUY]))
-        c_sell = float(np.sum(c_vol[c_side == _SIDE_SELL]))
-        c_tot = c_buy + c_sell
-        if c_tot > 0.0:
-            metrics["l2_cancel_imbalance"] = float((c_buy - c_sell) / c_tot)
+    e_ts: np.ndarray | None = None
+    e_sd: np.ndarray | None = None
+    e_px: np.ndarray | None = None
+    e_vol: np.ndarray | None = None
 
-    exec_mask = ev_c == _EVENT_EXECUTE
-    if np.any(exec_mask):
-        e_ts = ts_c[exec_mask]
-        e_sd = sd_c[exec_mask]
-        e_vol = vol_c[exec_mask]
-        e_amt = px_c[exec_mask] * e_vol
+    if trades is not None and not trades.empty:
+        t_ts_all = trades["timestamp"].to_numpy(dtype=np.uint64, copy=False)
+        t_cont = _continuous_mask(t_ts_all)
+        if np.any(t_cont):
+            side_col = (
+                "aggressor_side" if "aggressor_side" in trades.columns else "side"
+            )
+            e_ts = t_ts_all[t_cont]
+            e_sd = trades[side_col].to_numpy(dtype=np.int64, copy=False)[t_cont]
+            e_px = trades["price"].to_numpy(dtype=np.float64, copy=False)[t_cont]
+            e_vol = trades["volume"].to_numpy(dtype=np.float64, copy=False)[t_cont]
+    elif trades is None and on_missing_trades == "legacy_events" and np.any(cont):
+        ev_c = arr["type"][cont]
+        exec_mask = ev_c == _EVENT_EXECUTE
+        if np.any(exec_mask):
+            e_ts = arr["timestamp"][cont][exec_mask]
+            e_sd = arr["side"][cont][exec_mask]
+            e_px = arr["price"][cont][exec_mask].astype(np.float64)
+            e_vol = arr["volume"][cont][exec_mask].astype(np.float64)
 
-        metrics["l2_vpin"] = _compute_vpin(e_vol, e_sd, n_buckets=vpin_buckets)
-
+    if e_ts is not None and len(e_ts) > 0:
+        assert e_sd is not None and e_px is not None and e_vol is not None
+        e_amt = e_px * e_vol
+        metrics["l2_vpin"] = _compute_vpin(
+            e_vol,
+            e_sd,
+            n_buckets=vpin_buckets,
+            bucket_volume=vpin_bucket_volume,
+            rolling_window=vpin_rolling_window,
+        )
         buy_m = e_sd == _SIDE_BUY
         sell_m = e_sd == _SIDE_SELL
         b_vol = float(np.sum(e_vol[buy_m]))
@@ -304,20 +377,36 @@ def compute_ticker_day_microstructure(
 def compute_daily_microstructure_from_events(
     events: pd.DataFrame,
     *,
+    trades: pd.DataFrame | None = None,
+    on_missing_trades: Literal["raise", "nan", "legacy_events"] = "raise",
     max_workers: int = 1,
     snapshot_interval_ms: int = 3_000,
     tick_size: int = 100,
 ) -> pd.DataFrame:
-    """对多标的/多日期的 ``cn_stock_orderflow_events`` 计算 16 维日频微观结构因子表。"""
+    """对多标的/多日期的 ``cn_stock_orderflow_events`` (+ ``trades``) 计算 16 维日频微观结构因子表。"""
     cols = ["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES]
     if events.empty:
         return pd.DataFrame(columns=cols)
+    if trades is None and on_missing_trades == "raise":
+        raise ValueError(
+            "v2 microstructure trade factors require unique trades; "
+            "pass trades=... or on_missing_trades='nan'"
+        )
 
     work = events.copy()
     if "trade_date" in work.columns and "date" not in work.columns:
         work = work.rename(columns={"trade_date": "date"})
     work = work.sort_values(["date", "ticker", "seq"], kind="mergesort")
     oe = import_orderflow_engine()
+
+    trades_by_key: dict[tuple[pd.Timestamp, str], pd.DataFrame] = {}
+    if trades is not None and not trades.empty:
+        t_work = trades.copy()
+        if "trade_date" in t_work.columns and "date" not in t_work.columns:
+            t_work = t_work.rename(columns={"trade_date": "date"})
+        t_work["date"] = pd.to_datetime(t_work["date"])
+        for (td, tk), grp in t_work.groupby(["date", "ticker"], sort=False):
+            trades_by_key[(pd.Timestamp(td), str(tk))] = grp
 
     # 提取底层 NumPy 数组后按 (date, ticker) 切片，避免 pandas groupby 开销
     dates_arr = pd.to_datetime(work["date"]).to_numpy()
@@ -330,14 +419,22 @@ def compute_daily_microstructure_from_events(
     ev_arr = work["event_type"].to_numpy(dtype=np.uint8, copy=False)
     sd_arr = work["side"].to_numpy(dtype=np.int8, copy=False)
 
-    boundaries = np.flatnonzero(
-        (dates_arr[1:] != dates_arr[:-1]) | (tickers_arr[1:] != tickers_arr[:-1])
-    ) + 1
+    boundaries = (
+        np.flatnonzero(
+            (dates_arr[1:] != dates_arr[:-1]) | (tickers_arr[1:] != tickers_arr[:-1])
+        )
+        + 1
+    )
     starts = np.concatenate(([0], boundaries))
     ends = np.concatenate((boundaries, [len(work)]))
 
     def _run_slice(idx_pair: tuple[int, int]) -> dict[str, object]:
         s, e = idx_pair
+        dt_val = pd.Timestamp(dates_arr[s])
+        tk_val = str(tickers_arr[s])
+        t_slice = trades_by_key.get((dt_val, tk_val)) if trades is not None else None
+        if trades is not None and t_slice is None:
+            t_slice = pd.DataFrame(columns=trades.columns)
         res = compute_ticker_day_microstructure(
             ts_arr[s:e],
             seq_arr[s:e],
@@ -346,12 +443,14 @@ def compute_daily_microstructure_from_events(
             vol_arr[s:e],
             ev_arr[s:e],
             sd_arr[s:e],
+            trades=t_slice,
+            on_missing_trades=on_missing_trades,
             oe_module=oe,
             snapshot_interval_ms=snapshot_interval_ms,
             tick_size=tick_size,
         )
-        res["date"] = pd.Timestamp(dates_arr[s])
-        res["ticker"] = str(tickers_arr[s])
+        res["date"] = dt_val
+        res["ticker"] = tk_val
         return res
 
     slices = list(zip(starts.tolist(), ends.tolist()))
@@ -367,13 +466,23 @@ def compute_daily_microstructure_from_events(
 
 def _make_factor_cls(factor_name: str, desc: str) -> type[Factor]:
     cls_name = "".join(part.capitalize() for part in factor_name.split("_"))
+    needs_trades = factor_name in _TRADE_DEPENDENT_FACTORS
 
     def _depends_on(self: Factor) -> list[str]:
+        if needs_trades:
+            return ["cn_stock_orderflow_events", "cn_stock_orderflow_trades"]
         return ["cn_stock_orderflow_events"]
 
     def _compute(self: Factor, data: dict[str, pd.DataFrame]) -> pd.DataFrame:
+        trades = data.get("cn_stock_orderflow_trades")
+        if needs_trades and trades is None:
+            raise ValueError(
+                f"{self.name} v{MICROSTRUCTURE_FACTOR_VERSION} requires 'cn_stock_orderflow_trades'"
+            )
         panel = compute_daily_microstructure_from_events(
-            data["cn_stock_orderflow_events"]
+            data["cn_stock_orderflow_events"],
+            trades=trades,
+            on_missing_trades="nan" if not needs_trades else "raise",
         )
         return panel[["date", "ticker", self.name]].copy()
 
@@ -386,7 +495,7 @@ def _make_factor_cls(factor_name: str, desc: str) -> type[Factor]:
             "category": "time_series",
             "frequency": "daily",
             "asset_types": ("equity",),
-            "version": "1.0",
+            "version": MICROSTRUCTURE_FACTOR_VERSION,
             "depends_on": _depends_on,
             "compute": _compute,
             "__module__": __name__,
@@ -420,6 +529,7 @@ for _fname, _fdesc in _FACTOR_DESCS:
 
 __all__ = [
     "MICROSTRUCTURE_FACTOR_NAMES",
+    "MICROSTRUCTURE_FACTOR_VERSION",
     "compute_daily_microstructure_from_events",
     "compute_ticker_day_microstructure",
     *["".join(p.capitalize() for p in n.split("_")) for n, _ in _FACTOR_DESCS],
