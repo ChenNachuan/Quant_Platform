@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 import logging
-from dataclasses import asdict
 from pathlib import Path
 from typing import Iterable, Literal
 
@@ -29,7 +28,11 @@ from research.labeling import (
     forward_open_return,
     transform_target,
 )
-from research.ml.signal import write_experiment
+from research.ml.experiment import (
+    freeze_manifest,
+    new_run_id,
+    save_experiment_run,
+)
 from research.ml.transalpha import (
     TransAlphaConfig,
     TransAlphaHybridLoss,
@@ -853,6 +856,7 @@ def main(argv: list[str] | None = None) -> None:
         default="full_16f",
     )
     parser.add_argument("--experiment-id", default="transalpha")
+    parser.add_argument("--store-dir", default="experiments")
     parser.add_argument(
         "--normalize-target",
         action=argparse.BooleanOptionalAction,
@@ -925,7 +929,66 @@ def main(argv: list[str] | None = None) -> None:
         ),
         "dropped_features": dropped,
     }
-    path = write_experiment(args.experiment_id, metrics, asdict(config))
+    from execution.broker import SimBroker
+    from research.cross_sectional_backtest import CrossSectionalBacktest
+    from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
+
+    test_bars = bars.copy()
+    test_bars["date"] = pd.to_datetime(test_bars["date"])
+    test_bars = test_bars.loc[
+        test_bars["date"] >= pd.Timestamp(config.test_start)
+    ].copy()
+    bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
+    if len(bt_dates) >= 2:
+        broker = SimBroker({"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}})
+        strat = TransAlphaTopKStrategy(
+            transalpha, top_k=config.top_k, rebalance_freq=config.rebalance_freq
+        )
+        bt = CrossSectionalBacktest(broker)
+        bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
+        fills_rows = []
+        for step in bt_results:
+            for f in step.get("fills", []):
+                fills_rows.append(
+                    f
+                    if isinstance(f, dict)
+                    else getattr(f, "__dict__", {"fill": str(f)})
+                )
+        fills_df = pd.DataFrame(fills_rows)
+        nav_series = bt.nav_series
+    else:
+        fills_df = pd.DataFrame(columns=["date", "ticker", "side", "shares", "price"])
+        nav_series = pd.Series(dtype="float64")
+
+    manifest = freeze_manifest(
+        commit="local",
+        universe_asof=str(config.test_end),
+        features=tuple(features),
+        data_version=str(config.mode),
+        folds={
+            "train": [config.train_start, config.train_end],
+            "val": [config.val_start, config.val_end],
+            "test": [config.test_start, config.test_end],
+        },
+        label="forward_open_return_1d",
+        costs={"fee_model": "FeeModel"},
+        seeds=(int(config.lightgbm_params.get("random_state", 7)),),
+        model_name="TransAlpha",
+        feature_family=str(config.mode),
+        architecture_preset=config.architecture_preset,
+        effective_config=config.to_effective_dict(),
+    )
+    run_id = new_run_id(manifest, args.experiment_id, str(config.mode))
+    path = save_experiment_run(
+        args.store_dir,
+        run_id,
+        manifest,
+        config.to_effective_dict(),
+        transalpha,
+        fills_df,
+        nav_series,
+        metrics,
+    )
     logger.info("TransAlpha experiment saved to %s", path)
 
 
