@@ -78,6 +78,9 @@ def generate_orders(
     *,
     lot_size: int = 100,
     scores: Mapping[str, float] | None = None,
+    fee_model=None,
+    max_weight: float | None = None,
+    recheck_cash: bool = True,
 ) -> list[dict]:
     """完整订单生成：计算差额 -> 流动性告警（仅记录日志） -> 先卖后买排序。
 
@@ -115,7 +118,19 @@ def generate_orders(
                 o["ticker"],
             ),
         )
-    return sells + buys
+    combined = sells + buys
+    if recheck_cash and hasattr(account, "cash"):
+        return round_to_lots_and_recheck_cash(
+            combined,
+            account,
+            nav,
+            bars,
+            asof,
+            fee_model=fee_model,
+            max_weight=max_weight,
+            lot_size=lot_size,
+        )
+    return combined
 
 
 def round_to_lots_and_recheck_cash(
@@ -130,8 +145,8 @@ def round_to_lots_and_recheck_cash(
     lot_size: int = 100,
     asset_type: str = "stock",
 ) -> list[dict]:
-    """Round orders to lots, recheck post-rounding weight caps, and enforce cash + fees."""
-    del bars, asof
+    """Round orders to lots, enforce cumulative caps & real sellable holdings, and recheck cash."""
+    del bars, asof, asset_type
     _validate_nav(nav)
     _validate_lot_size(lot_size)
     if fee_model is None:
@@ -140,22 +155,48 @@ def round_to_lots_and_recheck_cash(
         fee_model = FeeModel()
 
     holdings = _holdings_map(account) if hasattr(account, "holdings") else {}
+    locked_raw = getattr(account, "locked_holdings", None) or {}
+    sellable_remaining: dict[str, int] = {
+        t: max(0, int(qty) - int(locked_raw.get(t, 0))) for t, qty in holdings.items()
+    }
+    approved_buy_shares: dict[str, int] = {}
+
     checked: list[dict] = []
     for raw in orders:
         o = dict(raw)
+        ticker = str(o["ticker"])
         rounded_shares = int(o["shares"] // lot_size) * lot_size
         if rounded_shares <= 0:
             continue
         price = float(o["limit_price"])
-        if o["side"] == "BUY" and max_weight is not None and price > 0:
-            cur_shares = holdings.get(o["ticker"], 0.0)
-            max_total_shares = (max_weight * nav) / price
-            allowed_buy = max(0.0, max_total_shares - cur_shares)
-            rounded_shares = min(
-                rounded_shares, int(allowed_buy // lot_size) * lot_size
-            )
+        if price <= 0:
+            continue
+
+        if o["side"] == "SELL":
+            avail_sell = sellable_remaining.get(ticker, 0)
+            allowed_sell = (avail_sell // lot_size) * lot_size
+            rounded_shares = min(rounded_shares, allowed_sell)
             if rounded_shares <= 0:
                 continue
+            sellable_remaining[ticker] = avail_sell - rounded_shares
+        elif o["side"] == "BUY":
+            if max_weight is not None:
+                cur_shares = int(holdings.get(ticker, 0)) + approved_buy_shares.get(
+                    ticker, 0
+                )
+                max_total_shares = (max_weight * nav) / price
+                allowed_buy = max(0.0, max_total_shares - cur_shares)
+                rounded_shares = min(
+                    rounded_shares, int(allowed_buy // lot_size) * lot_size
+                )
+                if rounded_shares <= 0:
+                    continue
+            approved_buy_shares[ticker] = (
+                approved_buy_shares.get(ticker, 0) + rounded_shares
+            )
+        else:
+            continue
+
         o["shares"] = rounded_shares
         checked.append(o)
 
