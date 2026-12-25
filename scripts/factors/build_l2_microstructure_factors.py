@@ -367,11 +367,16 @@ def main() -> None:
                         flush=True,
                     )
 
+    if not selected_cache_files:
+        print("No event files found for the requested range.", flush=True)
+        return
+
     full = pd.concat(
         [pd.read_parquet(p) for p in selected_cache_files], ignore_index=True
     )
     full["date"] = pd.to_datetime(full["date"])
     full = full.sort_values(["date", "ticker"], kind="mergesort").reset_index(drop=True)
+    processed_dates = sorted({pd.Timestamp(p.stem).normalize() for p in files})
 
     for name in MICROSTRUCTURE_FACTOR_NAMES:
         factor_df = full[["date", "ticker", name]].copy()
@@ -381,8 +386,7 @@ def main() -> None:
             save_factor_replace_range(
                 _FACTORS_BY_NAME[name],
                 factor_df,
-                start=args.start,
-                end=args.end,
+                dates=processed_dates,
             )
         print(f"Saved {name}: {len(factor_df):,} rows", flush=True)
 

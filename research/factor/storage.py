@@ -452,29 +452,42 @@ def save_factor_replace_range(
     *,
     start: str | pd.Timestamp | None = None,
     end: str | pd.Timestamp | None = None,
+    dates: Iterable[str | pd.Timestamp] | None = None,
     data_sources: Iterable[str] | None = None,
     data_hash: str | None = None,
 ) -> None:
-    """局部区间幂等替换写入当前版本目录，保留范围外的既有日期与跨年分区。"""
+    """局部区间/指定日期幂等替换写入当前版本目录，保留范围外的既有日期与跨年分区。"""
     freq = _validate_storage_frequency(getattr(factor, "frequency", "daily"))
     cols = resolved_output_columns(factor)
     data = _normalise(result, cols, frequency=freq)
     out_dir = _version_dir(base_dir, factor.name, factor.version, frequency=freq)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if start is None and end is None and data.empty:
-        return
-    r_start = pd.Timestamp(start) if start is not None else data["date"].min()
-    r_end = pd.Timestamp(end) if end is not None else data["date"].max()
-    if r_end < r_start:
-        raise ValueError(f"replace_range end ({r_end}) must be >= start ({r_start})")
+    replace_dates: pd.DatetimeIndex | None = None
+    if dates is not None:
+        raw_dates = list(dates)
+        if not raw_dates and data.empty:
+            return
+        replace_dates = pd.DatetimeIndex(pd.to_datetime(raw_dates)).normalize().unique()
+        range_parts = set(
+            _partition_keys(pd.Series(replace_dates), frequency=freq).tolist()
+        )
+        r_start = r_end = None
+    else:
+        if start is None and end is None and data.empty:
+            return
+        r_start = pd.Timestamp(start) if start is not None else data["date"].min()
+        r_end = pd.Timestamp(end) if end is not None else data["date"].max()
+        if r_end < r_start:
+            raise ValueError(
+                f"replace_range end ({r_end}) must be >= start ({r_start})"
+            )
+        range_parts = set(
+            _partition_keys(
+                pd.Series(pd.date_range(r_start, r_end, freq="D")), frequency=freq
+            ).tolist()
+        )
 
-    # Compute affected partitions from [r_start, r_end] and new data
-    range_parts = set(
-        _partition_keys(
-            pd.Series(pd.date_range(r_start, r_end, freq="D")), frequency=freq
-        ).tolist()
-    )
     if len(data):
         data = data.assign(_part=_partition_keys(data["date"], freq))
         data_by_part = {
@@ -493,7 +506,12 @@ def save_factor_replace_range(
         if path.exists():
             stored = pd.read_parquet(path)
             stored["date"] = pd.to_datetime(stored["date"], format="mixed")
-            kept = stored.loc[~stored["date"].between(r_start, r_end)].copy()
+            if replace_dates is not None:
+                kept = stored.loc[
+                    ~stored["date"].dt.normalize().isin(replace_dates)
+                ].copy()
+            else:
+                kept = stored.loc[~stored["date"].between(r_start, r_end)].copy()
             if new_chunk is not None and not new_chunk.empty:
                 merged = pd.concat([kept, new_chunk], ignore_index=True)
             else:
@@ -504,6 +522,8 @@ def save_factor_replace_range(
             continue
 
         if merged.empty:
+            if path.exists():
+                path.unlink()
             continue
         merged = (
             merged.drop_duplicates(["date", "ticker"], keep="last")
