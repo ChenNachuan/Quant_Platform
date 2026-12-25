@@ -93,6 +93,7 @@ def test_v07_generate_orders_enforces_cash_and_max_weight() -> None:
         bars=bars,
         asof=d,
         lot_size=100,
+        recheck_cash=True,
     )
     total_buy_cost = sum(
         o["shares"] * o["limit_price"]

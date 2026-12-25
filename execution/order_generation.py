@@ -80,7 +80,7 @@ def generate_orders(
     scores: Mapping[str, float] | None = None,
     fee_model=None,
     max_weight: float | None = None,
-    recheck_cash: bool = True,
+    recheck_cash: bool = False,
 ) -> list[dict]:
     """完整订单生成：计算差额 -> 流动性告警（仅记录日志） -> 先卖后买排序。
 

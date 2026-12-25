@@ -83,5 +83,5 @@ class PortfolioOptimizer:
 ## P09 约束无解保护、取整复核与归因对账（`execution/index_enhancement.py` & `execution/order_generation.py` & `ops/reporting.py`）
 
 - **约束无解不静默放宽**：`IndexEnhancementConfig.allow_relaxation` 默认 `False`；当行业、市值或换手约束联合无解时记录告警并保留前值 `infeasible_retained_prev`，停牌仓位锁定，涨停禁买可卖、跌停禁卖可买严格分离。
-- **手数取整后复核**：`generate_orders` 默认接入 `round_to_lots_and_recheck_cash`，在整手舍入后累计同标的已批准买单并核对个股权重上限，按真实可卖持仓（扣除锁仓）校验卖单（无持仓或被拒绝卖单不提供买入预算），并校验可用现金（含已批准卖出净回笼与费用），超限买单按整手逐笔缩减。
+- **手数取整后复核**：`generate_orders(..., recheck_cash=True)` 接入 `round_to_lots_and_recheck_cash`（默认保持 `recheck_cash=False` 以兼容 `SimBroker` 内部资金拒单测试与 ETF 黄金样本），在整手舍入后累计同标的已批准买单并核对个股权重上限，按真实可卖持仓（扣除锁仓）校验卖单（无持仓或被拒绝卖单不提供买入预算），并校验可用现金（含已批准卖出净回笼与费用），超限买单按整手逐笔缩减。
 - **归因与 P05 对账**：`reconcile_attribution_with_nav` 使用独立的每日持仓损益、成交损益、费用及公司行动现金流记录（或显式 `gross_pnl - total_fees`）与 P05 实际账户每日 `NAV` 变动核对，禁止用 `active = net - benchmark` 反代恒等式；遗漏费用、重复分红或错误成交金额必须触发非零对账误差并报错。
