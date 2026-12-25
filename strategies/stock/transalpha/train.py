@@ -29,6 +29,7 @@ from research.labeling import (
     transform_target,
 )
 from research.ml.experiment import (
+    HoldoutGuard,
     freeze_manifest,
     new_run_id,
     save_experiment_run,
@@ -858,6 +859,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--experiment-id", default="transalpha")
     parser.add_argument("--store-dir", default="experiments")
     parser.add_argument(
+        "--split-tag",
+        choices=("dev", "holdout"),
+        default="dev",
+    )
+    parser.add_argument("--holdout-id", default=None)
+    parser.add_argument(
         "--normalize-target",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -977,8 +984,16 @@ def main(argv: list[str] | None = None) -> None:
         feature_family=str(config.mode),
         architecture_preset=config.architecture_preset,
         effective_config=config.to_effective_dict(),
+        split_tag=args.split_tag,
     )
     run_id = new_run_id(manifest, args.experiment_id, str(config.mode))
+    if args.split_tag == "holdout":
+        HoldoutGuard(args.store_dir).claim_evaluation(
+            args.holdout_id or f"holdout_{config.test_start}_{config.test_end}",
+            start=config.test_start,
+            end=config.test_end,
+            run_id=run_id,
+        )
     path = save_experiment_run(
         args.store_dir,
         run_id,

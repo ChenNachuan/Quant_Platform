@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any, Literal
 import uuid
 
+import numpy as np
 import pandas as pd
+
+from data.storage_ops import FileLock
 
 SplitTag = Literal["dev", "holdout"]
 
@@ -142,22 +145,286 @@ class HoldoutGuard:
         end: str,
         run_id: str,
     ) -> None:
-        """Record a holdout evaluation or fail if that frozen holdout was already used."""
-        registry = self._load()
-        if holdout_id in registry:
-            prev = registry[holdout_id]
-            raise RuntimeError(
-                f"Holdout interval {holdout_id!r} ({start}..{end}) was already "
-                f"evaluated by run_id={prev.get('run_id')!r}; single-evaluation guard."
-            )
-        registry[holdout_id] = {
-            "start": str(start),
-            "end": str(end),
-            "run_id": str(run_id),
-            "evaluated_at": datetime.now(timezone.utc).isoformat(),
-        }
+        """Record a holdout evaluation or fail if that ID or date range was already used."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(
-            json.dumps(registry, indent=2, sort_keys=True),
-            encoding="utf-8",
+        start_iso = str(pd.Timestamp(start).date())
+        end_iso = str(pd.Timestamp(end).date())
+        if start_iso > end_iso:
+            raise ValueError(f"Invalid holdout range: {start_iso} > {end_iso}")
+
+        with FileLock(self._path):
+            registry = self._load()
+            if holdout_id in registry:
+                prev = registry[holdout_id]
+                raise RuntimeError(
+                    f"Holdout interval {holdout_id!r} ({start_iso}..{end_iso}) was already "
+                    f"evaluated by run_id={prev.get('run_id')!r}; single-evaluation guard."
+                )
+            for prev_id, prev in registry.items():
+                p_start = str(prev.get("start", ""))
+                p_end = str(prev.get("end", ""))
+                if p_start and p_end and start_iso <= p_end and end_iso >= p_start:
+                    raise RuntimeError(
+                        f"Holdout range {start_iso}..{end_iso} overlaps frozen holdout "
+                        f"{prev_id!r} ({p_start}..{p_end}, run_id={prev.get('run_id')!r}); "
+                        f"single-evaluation guard."
+                    )
+            registry[holdout_id] = {
+                "start": start_iso,
+                "end": end_iso,
+                "run_id": str(run_id),
+                "evaluated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._path.write_text(
+                json.dumps(registry, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+
+
+def train_linear_baseline(
+    panel: pd.DataFrame,
+    features: list[str],
+    *,
+    train_end: str,
+    prediction_start: str,
+    l2_alpha: float = 1e-2,
+    normalize_target: bool = True,
+) -> pd.DataFrame:
+    """Fit a ridge-regularized linear cross-sectional baseline and score OOS."""
+    from research.labeling import transform_target
+
+    work = panel.copy()
+    work["date"] = pd.to_datetime(work["date"])
+    train_cutoff = pd.Timestamp(train_end)
+    pred_start_ts = pd.Timestamp(prediction_start)
+
+    train_df = work.loc[work["date"] <= train_cutoff].copy()
+    if "label_available_at" in train_df.columns:
+        avail = pd.to_datetime(train_df["label_available_at"])
+        train_df = train_df.loc[avail.notna() & (avail <= train_cutoff)]
+    train_df = train_df.dropna(subset=["target"])
+    if train_df.empty:
+        raise ValueError("train_linear_baseline has no mature training rows")
+
+    y_train = (
+        transform_target(train_df, boundary=train_end, target_col="target")[
+            "target"
+        ].to_numpy(dtype=np.float64)
+        if normalize_target
+        else train_df["target"].to_numpy(dtype=np.float64)
+    )
+    x_train = (
+        train_df[features]
+        .apply(pd.to_numeric, errors="coerce")
+        .fillna(0.0)
+        .to_numpy(dtype=np.float64)
+    )
+    x_mean = np.mean(x_train, axis=0)
+    x_centered = x_train - x_mean
+    y_mean = float(np.mean(y_train))
+    y_centered = y_train - y_mean
+    reg = float(l2_alpha) * np.eye(len(features), dtype=np.float64)
+    coef = np.linalg.solve(x_centered.T @ x_centered + reg, x_centered.T @ y_centered)
+    intercept = y_mean - float(x_mean @ coef)
+
+    pred_df = work.loc[
+        work["date"] >= pred_start_ts, ["date", "ticker", *features]
+    ].copy()
+    x_pred = (
+        pred_df[features]
+        .apply(pd.to_numeric, errors="coerce")
+        .fillna(0.0)
+        .to_numpy(dtype=np.float64)
+    )
+    scores = x_pred @ coef + intercept
+    return pd.DataFrame(
+        {
+            "date": pred_df["date"].to_numpy(),
+            "ticker": pred_df["ticker"].to_numpy(),
+            "score": scores,
+        }
+    )
+
+
+def run_model_family_comparison(
+    panel: pd.DataFrame,
+    bars: pd.DataFrame,
+    *,
+    store_dir: str | Path,
+    families: dict[str, list[str]],
+    models: tuple[str, ...] = ("linear", "lightgbm", "transalpha"),
+    train_end: str,
+    val_start: str,
+    val_end: str,
+    test_start: str,
+    seq_len: int = 20,
+    d_model: int = 64,
+    epochs: int = 5,
+    top_k: int = 50,
+    buffer_k: int = 150,
+    random_state: int = 7,
+) -> dict[str, Any]:
+    """Run an executable model x feature-family matrix with paired-date comparison."""
+    from execution.broker import SimBroker
+    from research.backtest_metrics import (
+        compare_paired_dates,
+        compute_portfolio_diagnostics,
+        compute_quantile_buckets,
+        evaluate_buffered_portfolio,
+        evaluate_prediction_coverage,
+        evaluate_stratified_ic,
+    )
+    from research.cross_sectional_backtest import CrossSectionalBacktest
+    from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
+    from strategies.stock.transalpha.train import (
+        train_lightgbm_baseline,
+        train_transalpha,
+    )
+
+    work_panel = panel.copy()
+    work_panel["date"] = pd.to_datetime(work_panel["date"])
+    targets = work_panel.loc[
+        work_panel["date"] >= pd.Timestamp(test_start), ["date", "ticker", "target"]
+    ].copy()
+    test_bars = bars.copy()
+    test_bars["date"] = pd.to_datetime(test_bars["date"])
+    test_bars = test_bars.loc[test_bars["date"] >= pd.Timestamp(test_start)].copy()
+    bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
+
+    runs_out: list[dict[str, Any]] = []
+    nav_by_key: dict[tuple[str, str], pd.Series] = {}
+
+    for model_name in models:
+        for family_name, fam_cols in families.items():
+            if model_name == "linear":
+                scores = train_linear_baseline(
+                    work_panel,
+                    fam_cols,
+                    train_end=train_end,
+                    prediction_start=test_start,
+                )
+            elif model_name == "lightgbm":
+                scores = train_lightgbm_baseline(
+                    work_panel,
+                    fam_cols,
+                    train_end=train_end,
+                    prediction_start=test_start,
+                    params={
+                        "n_estimators": 20,
+                        "learning_rate": 0.05,
+                        "num_leaves": 15,
+                        "random_state": random_state,
+                        "verbosity": -1,
+                    },
+                    require_maturity_metadata=True,
+                )
+            elif model_name == "transalpha":
+                scores = train_transalpha(
+                    work_panel,
+                    fam_cols,
+                    train_end=train_end,
+                    prediction_start=test_start,
+                    seq_len=seq_len,
+                    d_model=d_model,
+                    epochs=epochs,
+                    val_start=val_start,
+                    val_end=val_end,
+                    random_state=random_state,
+                    require_maturity_metadata=True,
+                )
+            else:
+                raise ValueError(f"Unsupported model_name: {model_name!r}")
+
+            broker = SimBroker(
+                {"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}}
+            )
+            strat = TransAlphaTopKStrategy(scores, top_k=top_k, rebalance_freq="daily")
+            bt = CrossSectionalBacktest(broker)
+            bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
+            fills_rows = [
+                f if isinstance(f, dict) else getattr(f, "__dict__", {"fill": str(f)})
+                for step in bt_results
+                for f in step.get("fills", [])
+            ]
+            fills_df = pd.DataFrame(fills_rows)
+            nav_series = bt.nav_series
+            nav_by_key[(model_name, family_name)] = nav_series
+
+            diagnostics = {
+                "coverage": evaluate_prediction_coverage(scores, targets),
+                "stratified_ic": evaluate_stratified_ic(scores, targets),
+                "quantile_buckets": compute_quantile_buckets(scores, targets),
+                "buffered": evaluate_buffered_portfolio(
+                    scores, targets, top_k=top_k, buffer_k=buffer_k
+                ),
+                "portfolio_diagnostics": compute_portfolio_diagnostics(
+                    bt_results, net_nav=nav_series
+                ),
+            }
+            eff_cfg = {
+                "model": model_name,
+                "family": family_name,
+                "features": list(fam_cols),
+                "seq_len": seq_len,
+                "d_model": d_model,
+                "epochs": epochs,
+                "top_k": top_k,
+                "buffer_k": buffer_k,
+                "random_state": random_state,
+            }
+            manifest = freeze_manifest(
+                commit="local",
+                universe_asof=str(bt_dates[-1]) if bt_dates else test_start,
+                features=tuple(fam_cols),
+                data_version=family_name,
+                folds={
+                    "train_end": train_end,
+                    "val": [val_start, val_end],
+                    "test_start": test_start,
+                },
+                label="forward_open_return_1d",
+                costs={"fee_model": "FeeModel"},
+                seeds=(random_state,),
+                model_name=model_name,
+                feature_family=family_name,
+                architecture_preset="variant",
+                effective_config=eff_cfg,
+            )
+            run_id = new_run_id(manifest, model_name, family_name)
+            run_dir = save_experiment_run(
+                store_dir,
+                run_id,
+                manifest,
+                eff_cfg,
+                scores,
+                fills_df,
+                nav_series,
+                diagnostics,
+            )
+            runs_out.append(
+                {
+                    "run_id": run_id,
+                    "run_dir": str(run_dir),
+                    "model": model_name,
+                    "family": family_name,
+                    "diagnostics": diagnostics,
+                }
+            )
+
+    paired_comparisons: list[dict[str, Any]] = []
+    baseline_key = next(iter(nav_by_key))
+    base_ret = nav_by_key[baseline_key].pct_change().dropna()
+    for key, nav_s in nav_by_key.items():
+        if key == baseline_key:
+            continue
+        cand_ret = nav_s.pct_change().dropna()
+        paired_comparisons.append(
+            {
+                "baseline": baseline_key,
+                "candidate": key,
+                "comparison": compare_paired_dates(
+                    cand_ret, base_ret, block_bootstrap=True, block_size=5, n_boot=200
+                ),
+            }
         )
+    return {"runs": runs_out, "paired_comparisons": paired_comparisons}

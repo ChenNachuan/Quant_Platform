@@ -84,5 +84,5 @@ experiments/{exp_id}/    # metrics.json + config + 时间戳（本地 JSON 追�
 
 - **论文基线与变体显式隔离**：`ExperimentConfig.architecture_preset` 严格区分 `"paper_baseline"` 与 `"variant"`；选择 `"paper_baseline"` 时禁止启用 `rankglu`、时序衰减、软阈值、分组 CSD 或保序排序等变体模块。
 - **冻结清单与不可覆盖落盘**：`freeze_manifest(...)` 固化 `commit`、`universe_asof`、`features`、`data_version`、`folds`、`label`、`costs`、`seeds` 与 `effective_config`；`new_run_id(...)` 生成唯一运行 ID，`save_experiment_run(...)` 在目录已存在时直接报错，禁止覆盖历史结果。
-- **留出期单次评估门禁**：`HoldoutGuard` 登记已冻结的 `holdout` 区间，同一留出期仅允许正式评估一次，防止反复调参泄漏。
+- **留出期单次评估门禁**：`HoldoutGuard` 结合 `FileLock` 并发锁与 `(start, end)` 起止日期范围校验登记已冻结的 `holdout` 区间，同一或重叠留出期即使更换 `holdout_id` 亦禁止重复评估。`train.py::main()` 接入 `freeze_manifest`、`new_run_id`、`save_experiment_run` 与 `HoldoutGuard`；`run_model_family_comparison` 提供 `linear / lightgbm / transalpha` × `BASE / BASE_AMQI / BASE_LOB / BASE_TRADES` 可执行比较。
 - **配对日期比较与分位诊断**：`compare_paired_dates(..., block_bootstrap=True)` 仅在共同日期配对比较并显式报告覆盖率差异；`compute_quantile_buckets` 与 `compute_portfolio_diagnostics` 统一输出 Top 1%/5%/10% 收益、留存率、实际换手、毛净差及相对基准回撤。
