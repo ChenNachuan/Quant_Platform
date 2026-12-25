@@ -80,6 +80,8 @@ def run_backtest_comparison(
     initial_cash: float = 1_000_000.0,
     risk: dict | None = None,
     price_convention: Literal["open", "close"] = "open",
+    corporate_actions: list | None = None,
+    defer_fills: bool = True,
 ) -> dict[str, dict[str, float]]:
     """Run the two model score sets through identical CrossSectionalBacktests."""
     required = {"date", "ticker", "open", "close", "volume"}
@@ -100,7 +102,17 @@ def run_backtest_comparison(
             scores, top_k=top_k, rebalance_freq=rebalance_freq
         )
         bt = CrossSectionalBacktest(broker)
-        return bt.run(strategy, work_bars, dates), broker, bt.nav_series
+        return (
+            bt.run(
+                strategy,
+                work_bars,
+                dates,
+                corporate_actions=corporate_actions,
+                defer_fills=defer_fills,
+            ),
+            broker,
+            bt.nav_series,
+        )
 
     lgbm_results, lgbm_broker, lgbm_nav = run(lightgbm_scores)
     trans_results, trans_broker, trans_nav = run(transalpha_scores)

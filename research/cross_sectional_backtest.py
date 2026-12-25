@@ -107,6 +107,16 @@ class CrossSectionalBacktest:
         pending_weights: dict[str, float] = {}
 
         for idx, day in enumerate(dates):
+            ledger = getattr(getattr(self._broker, "account", None), "ledger", None)
+            if ledger is not None and hasattr(ledger, "begin_trading_day"):
+                ledger.begin_trading_day()
+
+            if ledger is not None and hasattr(
+                ledger, "apply_pre_open_corporate_action"
+            ):
+                for ca in actions:
+                    ledger.apply_pre_open_corporate_action(ca, day=day)
+
             if defer_fills and pending_orders:
                 results.append(
                     self._submit_deferred(
@@ -117,16 +127,28 @@ class CrossSectionalBacktest:
                 pending_decision_day = None
                 pending_weights = {}
 
-            ledger = getattr(getattr(self._broker, "account", None), "ledger", None)
-            if ledger is not None and hasattr(ledger, "apply_corporate_action"):
-                for ca in actions:
-                    ledger.apply_corporate_action(ca, day=day)
-
             _mark_to_market(self._broker, bars, day)
             if hasattr(self._broker, "get_nav"):
                 nav_by_date[day] = float(self._broker.get_nav())
             if ledger is not None and hasattr(ledger, "assert_asset_identity"):
                 ledger.assert_asset_identity()
+            if (
+                defer_fills
+                and ledger is not None
+                and hasattr(ledger, "assert_daily_pnl_identity")
+            ):
+                day_closes: dict[str, float] = {}
+                for tk in set(ledger.positions) | set(
+                    getattr(ledger, "_day_prev_positions", {})
+                ):
+                    px = get_latest_price(bars, tk, day, field="close")
+                    if px is not None:
+                        day_closes[tk] = float(px)
+                ledger.assert_daily_pnl_identity(day_closes)
+
+            if ledger is not None and hasattr(ledger, "apply_close_corporate_action"):
+                for ca in actions:
+                    ledger.apply_close_corporate_action(ca, day=day)
 
             if day in rebalance_set:
                 if defer_fills:

@@ -284,6 +284,11 @@ class SimAccount:
         self._ca_recorded_qty: dict[str, int] = {}
         self._ca_pending_receivables: dict[str, float] = {}
         self._ca_applied: set[tuple[str, str]] = set()
+        self._day_prev_nav: float = cash
+        self._day_prev_positions: dict[str, tuple[int, float]] = {}
+        self._day_trades: list[tuple[str, Direction, float, int, float]] = []
+        self._day_ca_delta: float = 0.0
+        self._day_splits: dict[str, float] = {}
 
     @property
     def cash(self) -> float:
@@ -317,20 +322,61 @@ class SimAccount:
                 f"Asset identity violated: lhs={lhs:.6f} != nav={self._nav:.6f}"
             )
 
-    def apply_corporate_action(self, action: CorporateAction, *, day: date) -> float:
-        """Apply record / ex-dividend+split / payout phases idempotently on *day*."""
+    def begin_trading_day(
+        self, prev_close_prices: dict[str, float] | None = None
+    ) -> None:
+        """Snapshot start-of-day NAV/positions and clear per-day PnL accumulators."""
+        self._day_prev_nav = float(self._nav)
+        self._day_prev_positions = {}
+        for tk, pos in self._positions.items():
+            if pos.quantity == 0:
+                continue
+            prev_px = (
+                float(prev_close_prices[tk])
+                if prev_close_prices is not None and tk in prev_close_prices
+                else float(pos.market_value / pos.quantity)
+            )
+            self._day_prev_positions[tk] = (int(pos.quantity), prev_px)
+        self._day_trades = []
+        self._day_ca_delta = 0.0
+        self._day_splits = {}
+
+    def compute_expected_daily_pnl(self, close_prices: dict[str, float]) -> float:
+        """Independently compute expected daily PnL from prev holdings, trades, fees, and CAs."""
+        holding_pnl = 0.0
+        for tk, (prev_qty, prev_px) in self._day_prev_positions.items():
+            split = self._day_splits.get(tk, 1.0)
+            cur_px = float(close_prices.get(tk, prev_px / split))
+            holding_pnl += (prev_qty * split) * cur_px - prev_qty * prev_px
+
+        trade_pnl = 0.0
+        for tk, direction, fill_px, qty, comm in self._day_trades:
+            signed_qty = qty if direction == Direction.BUY else -qty
+            cur_px = float(close_prices.get(tk, fill_px))
+            trade_pnl += signed_qty * (cur_px - fill_px) - comm
+
+        return float(holding_pnl + trade_pnl + self._day_ca_delta)
+
+    def assert_daily_pnl_identity(
+        self, close_prices: dict[str, float], tol: float = 1e-6
+    ) -> None:
+        """Verify ``nav[t] - nav[t-1] == independent_pnl(prev_qty, trades, fees, CA)``."""
+        expected_pnl = self.compute_expected_daily_pnl(close_prices)
+        actual_delta = float(self._nav - self._day_prev_nav)
+        eff_tol = max(tol, abs(self._nav) * 1e-12)
+        if abs(actual_delta - expected_pnl) > eff_tol:
+            raise AssertionError(
+                f"Daily PnL identity violated: actual_delta={actual_delta:.6f} "
+                f"!= expected_pnl={expected_pnl:.6f}"
+            )
+
+    def apply_pre_open_corporate_action(
+        self, action: CorporateAction, *, day: date
+    ) -> float:
+        """Apply pre-open ex-date (split/dividend) and payout phases idempotently."""
         if action.split_ratio <= 0:
             raise ValueError("split_ratio must be positive")
         equity_delta = 0.0
-
-        if day == action.record_date:
-            key = (action.action_id, "record")
-            if key not in self._ca_applied:
-                self._ca_applied.add(key)
-                pos = self._positions.get(action.ticker)
-                self._ca_recorded_qty[action.action_id] = (
-                    int(pos.quantity) if pos is not None else 0
-                )
 
         if day == action.ex_date:
             key = (action.action_id, "ex")
@@ -344,6 +390,9 @@ class SimAccount:
                     if action.split_ratio != 1.0 and pos is not None:
                         pos.quantity = int(round(pos.quantity * action.split_ratio))
                         pos.avg_cost = float(pos.avg_cost / action.split_ratio)
+                        self._day_splits[action.ticker] = self._day_splits.get(
+                            action.ticker, 1.0
+                        ) * float(action.split_ratio)
                     div_amt = float(eligible_qty) * float(
                         action.cash_dividend_per_share
                     )
@@ -359,6 +408,7 @@ class SimAccount:
                             self._dividend_receivable += div_amt
                             self._ca_pending_receivables[action.action_id] = div_amt
                         self._nav += div_amt
+                        self._day_ca_delta += div_amt
                         equity_delta += div_amt
 
         payout_d = (
@@ -374,6 +424,24 @@ class SimAccount:
                     self._account.cash += amt
 
         return equity_delta
+
+    def apply_close_corporate_action(
+        self, action: CorporateAction, *, day: date
+    ) -> None:
+        """Capture record-date eligible position at market close idempotently."""
+        if day == action.record_date:
+            key = (action.action_id, "record")
+            if key not in self._ca_applied:
+                self._ca_applied.add(key)
+                pos = self._positions.get(action.ticker)
+                self._ca_recorded_qty[action.action_id] = (
+                    int(pos.quantity) if pos is not None else 0
+                )
+
+    def apply_corporate_action(self, action: CorporateAction, *, day: date) -> float:
+        """Apply record / ex-dividend+split / payout phases idempotently on *day*."""
+        self.apply_close_corporate_action(action, day=day)
+        return self.apply_pre_open_corporate_action(action, day=day)
 
     @property
     def account(self) -> Account:
@@ -420,6 +488,15 @@ class SimAccount:
         """结算成交并更新持仓：按现有持仓隐含盯市价增减市值，成交价差计入已实现盈亏。"""
         settle_fill(order, self._account, trade)
         self._nav -= trade.commission
+        self._day_trades.append(
+            (
+                trade.ticker,
+                order.direction,
+                float(trade.fill_price),
+                int(trade.filled_qty),
+                float(trade.commission),
+            )
+        )
 
         ticker = trade.ticker
         fill_value = trade.fill_price * trade.filled_qty
