@@ -148,6 +148,7 @@ def record_multifreq_telemetry(
     min_coverage: float = 0.8,
     min_effective_samples: int = 20,
     min_oos_ic_delta: float = 0.001,
+    min_folds: int = 2,
     min_positive_fold_ratio: float = 0.6,
     max_peak_rss_mb: float | None = None,
     max_elapsed_sec: float | None = None,
@@ -169,6 +170,8 @@ def record_multifreq_telemetry(
         reasons.append("missing_fold_ic_deltas")
     elif len(fold_ic_deltas) == 0:
         reasons.append("empty_fold_ic_deltas")
+    elif len(fold_ic_deltas) < int(min_folds):
+        reasons.append(f"insufficient_folds:{len(fold_ic_deltas)}<{int(min_folds)}")
     else:
         fold_arr = np.asarray(fold_ic_deltas, dtype=np.float64)
         if not np.all(np.isfinite(fold_arr)):
@@ -200,4 +203,87 @@ def record_multifreq_telemetry(
         "oos_ic_delta": float(oos_ic_delta),
         "rejection_reasons": reasons,
         "admit_multifreq": len(reasons) == 0,
+    }
+
+
+def run_end_to_end_family_ablation(
+    panel: pd.DataFrame,
+    candidates_by_family: dict[str, list[str]],
+    *,
+    folds: list[dict[str, str]],
+    store_dir: str | Path,
+    experiment_id: str,
+    disclosures: pd.DataFrame | None = None,
+    pit_value_cols: list[str] | None = None,
+    min_coverage: float = 0.5,
+    min_rank_ic: float = 0.01,
+) -> dict[str, Any]:
+    """Run per-fold PIT join, fit-only admission, and same-model family ablation."""
+    from research.backtest_metrics import evaluate_stratified_ic
+    from research.factor.pit import select_pit_vintage
+    from research.ml.experiment import train_linear_baseline
+
+    fold_selections: list[dict[str, Any]] = []
+    comparisons: list[dict[str, Any]] = []
+    all_families = dict(candidates_by_family)
+    base_name = next(iter(all_families))
+
+    for fold in folds:
+        fold_id = str(fold["fold_id"])
+        fit_end = str(fold["fit_end"])
+        eval_start = str(fold["eval_start"])
+        eval_end = str(fold["eval_end"])
+
+        work = panel.copy()
+        work["date"] = pd.to_datetime(work["date"])
+        if disclosures is not None and pit_value_cols:
+            vintage = select_pit_vintage(disclosures, fit_end)
+            if not vintage.empty:
+                latest_pit = vintage.sort_values(
+                    ["ticker", "report_period"]
+                ).drop_duplicates(subset=["ticker"], keep="last")[
+                    ["ticker", *pit_value_cols]
+                ]
+                work = work.merge(latest_pit, on="ticker", how="left")
+
+        sel = run_fit_only_factor_admission(
+            work,
+            all_families,
+            fit_end=fit_end,
+            store_dir=store_dir,
+            experiment_id=f"{experiment_id}_{fold_id}",
+            min_coverage=min_coverage,
+            min_rank_ic=min_rank_ic,
+            require_maturity_metadata=True,
+        )
+        sel["fold_id"] = fold_id
+        fold_selections.append(sel)
+
+        eval_targets = work.loc[
+            (work["date"] >= pd.Timestamp(eval_start))
+            & (work["date"] <= pd.Timestamp(eval_end)),
+            ["date", "ticker", "target"],
+        ].copy()
+        fold_scores: dict[str, dict[str, float]] = {}
+        for fam_name, fam_cols in all_families.items():
+            use_cols = (
+                list(fam_cols)
+                if fam_name == base_name
+                else list(dict.fromkeys([*all_families[base_name], *fam_cols]))
+            )
+            preds = train_linear_baseline(
+                work,
+                use_cols,
+                train_end=fit_end,
+                prediction_start=eval_start,
+            )
+            preds["date"] = pd.to_datetime(preds["date"])
+            preds = preds.loc[preds["date"] <= pd.Timestamp(eval_end)].copy()
+            fold_scores[fam_name] = evaluate_stratified_ic(preds, eval_targets)
+        comparisons.append({"fold_id": fold_id, "family_ic": fold_scores})
+
+    return {
+        "experiment_id": experiment_id,
+        "fold_selections": fold_selections,
+        "comparisons": comparisons,
     }
