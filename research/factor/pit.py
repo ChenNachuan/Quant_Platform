@@ -1,0 +1,167 @@
+"""Point-in-time (PIT) financial statement vintage selection and TTM helpers."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Iterable
+
+import numpy as np
+import pandas as pd
+
+_UNIT_FACTORS: dict[str, float] = {
+    "yuan": 1.0,
+    "wan": 1e4,
+    "yi": 1e8,
+}
+
+
+def _parse_fiscal_year_quarter(series: pd.Series) -> tuple[pd.Series, pd.Series]:
+    dt = pd.to_datetime(series)
+    month = dt.dt.month
+    quarter = ((month - 1) // 3) + 1
+    return dt.dt.year.astype("int64"), quarter.astype("int64")
+
+
+def convert_currency_unit(
+    values: pd.Series,
+    from_unit: str,
+    to_unit: str = "yuan",
+) -> pd.Series:
+    """Convert monetary series across ``yuan``, ``wan``, and ``yi``."""
+    if from_unit not in _UNIT_FACTORS or to_unit not in _UNIT_FACTORS:
+        raise ValueError(
+            f"Unsupported currency unit conversion: {from_unit!r} -> {to_unit!r}"
+        )
+    scale = _UNIT_FACTORS[from_unit] / _UNIT_FACTORS[to_unit]
+    return pd.to_numeric(values, errors="coerce") * scale
+
+
+def select_pit_vintage(
+    disclosures: pd.DataFrame,
+    decision_date: date | str,
+    *,
+    ticker_col: str = "ticker",
+    period_col: str = "report_period",
+    published_col: str = "ann_date",
+    revision_col: str = "revision_seq",
+) -> pd.DataFrame:
+    """Select latest disclosed row per ``(ticker, report_period)`` as of ``decision_date``."""
+    if disclosures.empty:
+        return disclosures.copy()
+    cutoff = pd.Timestamp(decision_date).normalize()
+    work = disclosures.copy()
+    work["_pub_ts"] = pd.to_datetime(work[published_col]).dt.normalize()
+    work = work.loc[work["_pub_ts"] <= cutoff].copy()
+    if work.empty:
+        return work.drop(columns=["_pub_ts"]).reset_index(drop=True)
+
+    sort_cols = [ticker_col, period_col, "_pub_ts"]
+    if revision_col in work.columns:
+        sort_cols.append(revision_col)
+    work = work.sort_values(sort_cols, kind="mergesort")
+    vintage = (
+        work.groupby([ticker_col, period_col], sort=True, as_index=False)
+        .last()
+        .sort_values([ticker_col, period_col], kind="mergesort")
+        .drop(columns=["_pub_ts"])
+        .reset_index(drop=True)
+    )
+    return vintage
+
+
+def ytd_to_quarter(
+    vintage: pd.DataFrame,
+    value_cols: Iterable[str],
+    *,
+    reset_at_fiscal_year: bool = True,
+    ticker_col: str = "ticker",
+    period_col: str = "report_period",
+) -> pd.DataFrame:
+    """Convert cumulative YTD report values to single-quarter values per ticker."""
+    cols = list(value_cols)
+    work = vintage.copy()
+    if work.empty:
+        for c in cols:
+            work[f"{c}_q"] = pd.Series(dtype="float64")
+        work["quarter_status"] = pd.Series(dtype="object")
+        return work
+
+    fy, fq = _parse_fiscal_year_quarter(work[period_col])
+    work["_fy"] = fy
+    work["_fq"] = fq
+    work = work.sort_values([ticker_col, "_fy", "_fq"], kind="mergesort").reset_index(
+        drop=True
+    )
+    for c in cols:
+        work[f"{c}_q"] = np.nan
+    work["quarter_status"] = "ok"
+
+    for _, grp in work.groupby(ticker_col, sort=False):
+        idxs = grp.index.to_list()
+        by_yq = {(int(work.at[i, "_fy"]), int(work.at[i, "_fq"])): i for i in idxs}
+        for i in idxs:
+            y = int(work.at[i, "_fy"])
+            q = int(work.at[i, "_fq"])
+            if q == 1 and reset_at_fiscal_year:
+                for c in cols:
+                    work.at[i, f"{c}_q"] = float(work.at[i, c])
+                continue
+            prev_key = (y, q - 1) if q > 1 else (y - 1, 4)
+            prev_idx = by_yq.get(prev_key)
+            if prev_idx is None:
+                work.at[i, "quarter_status"] = "missing_prior_quarter"
+                continue
+            for c in cols:
+                cur_val = pd.to_numeric(work.at[i, c], errors="coerce")
+                prev_val = pd.to_numeric(work.at[prev_idx, c], errors="coerce")
+                if pd.isna(cur_val) or pd.isna(prev_val):
+                    work.at[i, "quarter_status"] = "missing_prior_value"
+                else:
+                    work.at[i, f"{c}_q"] = float(cur_val - prev_val)
+
+    return work.drop(columns=["_fy", "_fq"])
+
+
+def require_four_consecutive_quarters(
+    quarterly: pd.DataFrame,
+    value_cols: Iterable[str],
+    *,
+    ticker_col: str = "ticker",
+    period_col: str = "report_period",
+) -> pd.DataFrame:
+    """Compute TTM only when 4 exact consecutive quarters are present and finite."""
+    cols = list(value_cols)
+    work = quarterly.copy()
+    if work.empty:
+        for c in cols:
+            work[f"{c}_ttm"] = pd.Series(dtype="float64")
+        work["ttm_status"] = pd.Series(dtype="object")
+        return work
+
+    fy, fq = _parse_fiscal_year_quarter(work[period_col])
+    work["_fy"] = fy
+    work["_fq"] = fq
+    work = work.sort_values([ticker_col, "_fy", "_fq"], kind="mergesort").reset_index(
+        drop=True
+    )
+    for c in cols:
+        work[f"{c}_ttm"] = np.nan
+    work["ttm_status"] = "ok"
+
+    for _, grp in work.groupby(ticker_col, sort=False):
+        idxs = grp.index.to_list()
+        by_qidx = {int(work.at[i, "_fy"]) * 4 + int(work.at[i, "_fq"]): i for i in idxs}
+        for i in idxs:
+            q_end = int(work.at[i, "_fy"]) * 4 + int(work.at[i, "_fq"])
+            needed = [by_qidx.get(q_end - k) for k in range(4)]
+            if any(n is None for n in needed):
+                work.at[i, "ttm_status"] = "missing_quarter"
+                continue
+            for c in cols:
+                vals = [pd.to_numeric(work.at[n, c], errors="coerce") for n in needed]
+                if any(pd.isna(v) or not np.isfinite(v) for v in vals):
+                    work.at[i, "ttm_status"] = "missing_value"
+                else:
+                    work.at[i, f"{c}_ttm"] = float(sum(vals))
+
+    return work.drop(columns=["_fy", "_fq"])

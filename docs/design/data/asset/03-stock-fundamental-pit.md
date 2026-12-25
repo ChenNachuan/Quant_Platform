@@ -201,3 +201,11 @@
 | `rating_score` | `float` | Y | 综合评级得分 |
 | `tp_median` | `float` | Y | 一致目标价中位数 |
 | `quality_flag` | `int` | N | `0 <= x < 32` |
+
+---
+
+## 8. P07 PIT 财务时点与因子准入契约（`research/factor/pit.py` & `research/factor/selection.py`）
+
+- **PIT 披露版本选择（`select_pit_vintage`）**：严格按 `ann_date <= decision_date` 过滤并按 `(ticker, report_period)` 取最新披露修订；结果按 `(ticker, report_period)` 确定性排序，交错标的行顺序变换或追加未来修订均不改变历史截面。
+- **YTD 转单季与连续四季度 TTM**：`ytd_to_quarter(..., reset_at_fiscal_year=True)` 按 `ticker` 独立推进且新财年 Q1 自动清零；缺失前置季度时单季值返回 `NaN` 并标记 `quarter_status="missing_prior_quarter"`。`require_four_consecutive_quarters` 仅在连续 4 个季度均完整且有限时输出 TTM，否则返回 `NaN` 并标记 `ttm_status="missing_quarter"`。
+- **实验选列与生产状态隔离**：`ablate_families` 仅在 `fit_panel` 内完成质量门控与家族消融，`save_experiment_selection` 独立落盘，不污染生产 `FactorRegistry`；`record_multifreq_telemetry` 记录快照到分钟的覆盖率、内存与耗时，仅 `oos_ic_delta > 0` 允许扩频准入。
