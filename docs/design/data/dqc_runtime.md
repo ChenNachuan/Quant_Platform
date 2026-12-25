@@ -68,3 +68,9 @@ python -m data.dqc.report revalidate --source S --table X --start S --end E  # �
 - 被拒批次先写报告再进quarantine,保证拒收事实有记录
 - 回填按日期并行 joblib.Parallel(n_jobs=4),日常单线程
 - reingest/revalidate分工:前者重下载+重跑,后者只重验,成本差一个数量级
+
+## P08 工单契约、版本合并与复检门禁（`data/dqc/issue.py`）
+
+- **短哈希冲突检测**：`save_issues` 按 `(trade_date, canonical_table, rule_id, extra_key)` 核对业务键；同 ID 同业务键幂等去重，同 ID 不同业务键显式抛出 `ValueError` 冲突，禁止静默丢单。
+- **乱序更新不回退**：`merge_by_issue_id_and_revision` 与 `load_issues` 按单调 `revision` 合并 `issue_updates.jsonl`，忽略迟到的旧版本状态更新。
+- **精确复检闭环**：`recheck_exact_asset_date_rule` 要求 `retry_completed=True`、`(trade_date, table, rule_id)` 精确匹配且 `recheck_passed=True` 才允许 `can_close=True`，否则维持原状态不得结案。
