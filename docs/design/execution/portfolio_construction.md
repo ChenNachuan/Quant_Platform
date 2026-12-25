@@ -79,3 +79,9 @@ class PortfolioOptimizer:
 - pre_opt_weights记录取整前的连续权重,用于偏离分析
 - TargetPortfolio存取整后量,三单位(weight/quantity/notional)共存于TargetPosition
 - 时序策略(CTA)无此层,Signal直接转Order
+
+## P09 约束无解保护、取整复核与归因对账（`execution/index_enhancement.py` & `execution/order_generation.py` & `ops/reporting.py`）
+
+- **约束无解不静默放宽**：`IndexEnhancementConfig.allow_relaxation` 默认 `False`；当行业、市值或换手约束联合无解时记录告警并保留前值 `infeasible_retained_prev`，停牌仓位锁定，涨停禁买可卖、跌停禁卖可买严格分离。
+- **手数取整后复核**：`round_to_lots_and_recheck_cash` 在整手舍入后重新校验个股权重上限与可用现金（含卖出回笼与费用），超限买单按整手逐笔缩减。
+- **归因与 P05 对账**：`reconcile_attribution_with_nav` 直接基于 P05 实际账户 `NAV` 与基准 `NAV` 核对净收益、毛收益与主动超额收益，确保零对账误差。

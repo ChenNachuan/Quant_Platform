@@ -118,6 +118,82 @@ def generate_orders(
     return sells + buys
 
 
+def round_to_lots_and_recheck_cash(
+    orders: list[dict],
+    account,
+    nav: float,
+    bars: pd.DataFrame,
+    asof: date | str,
+    *,
+    fee_model=None,
+    max_weight: float | None = None,
+    lot_size: int = 100,
+    asset_type: str = "stock",
+) -> list[dict]:
+    """Round orders to lots, recheck post-rounding weight caps, and enforce cash + fees."""
+    del bars, asof
+    _validate_nav(nav)
+    _validate_lot_size(lot_size)
+    if fee_model is None:
+        from execution.fee_model import FeeModel
+
+        fee_model = FeeModel()
+
+    holdings = _holdings_map(account) if hasattr(account, "holdings") else {}
+    checked: list[dict] = []
+    for raw in orders:
+        o = dict(raw)
+        rounded_shares = int(o["shares"] // lot_size) * lot_size
+        if rounded_shares <= 0:
+            continue
+        price = float(o["limit_price"])
+        if o["side"] == "BUY" and max_weight is not None and price > 0:
+            cur_shares = holdings.get(o["ticker"], 0.0)
+            max_total_shares = (max_weight * nav) / price
+            allowed_buy = max(0.0, max_total_shares - cur_shares)
+            rounded_shares = min(
+                rounded_shares, int(allowed_buy // lot_size) * lot_size
+            )
+            if rounded_shares <= 0:
+                continue
+        o["shares"] = rounded_shares
+        checked.append(o)
+
+    available_cash = float(getattr(account, "cash", 0.0))
+    for o in checked:
+        if o["side"] == "SELL":
+            notional = o["shares"] * float(o["limit_price"])
+            fee = float(
+                fee_model.compute(
+                    "SELL", float(o["limit_price"]), int(o["shares"]), str(o["ticker"])
+                )
+            )
+            available_cash += max(0.0, notional - fee)
+
+    def _buy_cost(order: dict) -> float:
+        if int(order["shares"]) <= 0:
+            return 0.0
+        notional = order["shares"] * float(order["limit_price"])
+        fee = float(
+            fee_model.compute(
+                "BUY",
+                float(order["limit_price"]),
+                int(order["shares"]),
+                str(order["ticker"]),
+            )
+        )
+        return notional + fee
+
+    buy_indices = [i for i, o in enumerate(checked) if o["side"] == "BUY"]
+    total_buy = sum(_buy_cost(checked[i]) for i in buy_indices)
+    for idx in reversed(buy_indices):
+        while total_buy > available_cash + 1e-9 and checked[idx]["shares"] >= lot_size:
+            checked[idx]["shares"] -= lot_size
+            total_buy = sum(_buy_cost(checked[i]) for i in buy_indices)
+
+    return [o for o in checked if o["shares"] > 0]
+
+
 def check_split_needed(
     order: dict,
     bars: pd.DataFrame,

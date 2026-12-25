@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 import numpy as np
 from scipy import sparse
 from scipy.optimize import linprog
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -15,14 +18,15 @@ class IndexEnhancementConfig:
 
     max_weight: float = 0.01
     max_active_weight: float = 0.008
-    max_industry_dev: float = 0.01
-    max_mcap_dev: float = 0.05
+    max_industry_dev: float | None = 0.01
+    max_mcap_dev: float | None = 0.05
     max_turnover: float = 0.08
     turnover_penalty: float = 0.0015
     active_threshold: float = 0.002
     active_penalty_low: float = 0.0005
     active_penalty_high: float = 0.004
     target_total_weight: float = 1.0
+    allow_relaxation: bool = False
 
 
 def _solve_lp(
@@ -64,7 +68,9 @@ def _solve_lp(
     # 2) w - d_plus + d_minus = w_prev
     ones_row = sparse.csr_matrix(np.ones((1, n), dtype=np.float64))
     zero_row = sparse.csr_matrix((1, n), dtype=np.float64)
-    eq_top = sparse.hstack([ones_row, zero_row, zero_row, zero_row, zero_row], format="csr")
+    eq_top = sparse.hstack(
+        [ones_row, zero_row, zero_row, zero_row, zero_row], format="csr"
+    )
     eq_bot = sparse.hstack([eye_n, -eye_n, eye_n, zero_n, zero_n], format="csr")
     A_eq = sparse.vstack([eq_top, eq_bot], format="csr")
     b_eq = np.concatenate([[target_total_weight], w_prev])
@@ -78,7 +84,9 @@ def _solve_lp(
     ub_rhs: list[np.ndarray | float] = [w_bench, -w_bench]
 
     if max_turnover is not None:
-        t_row = sparse.hstack([zero_row, ones_row, ones_row, zero_row, zero_row], format="csr")
+        t_row = sparse.hstack(
+            [zero_row, ones_row, ones_row, zero_row, zero_row], format="csr"
+        )
         ub_rows.append(t_row)
         ub_rhs.append(np.array([float(max_turnover)], dtype=np.float64))
 
@@ -112,9 +120,15 @@ def _solve_lp(
     if z_mcap is not None and max_mcap_dev is not None:
         b_mcap = float(np.dot(w_bench, z_mcap))
         z_row = sparse.csr_matrix(z_mcap.reshape(1, n))
-        ub_rows.append(sparse.hstack([z_row, zero_row, zero_row, zero_row, zero_row], format="csr"))
+        ub_rows.append(
+            sparse.hstack([z_row, zero_row, zero_row, zero_row, zero_row], format="csr")
+        )
         ub_rhs.append(np.array([b_mcap + max_mcap_dev], dtype=np.float64))
-        ub_rows.append(sparse.hstack([-z_row, zero_row, zero_row, zero_row, zero_row], format="csr"))
+        ub_rows.append(
+            sparse.hstack(
+                [-z_row, zero_row, zero_row, zero_row, zero_row], format="csr"
+            )
+        )
         ub_rhs.append(np.array([-b_mcap + max_mcap_dev], dtype=np.float64))
 
     A_ub = sparse.vstack(ub_rows, format="csr")
@@ -160,7 +174,11 @@ def optimize_index_enhancement_weights(
 
     alpha_f = np.nan_to_num(np.asarray(alpha, dtype=np.float64), nan=0.0)
     wb = np.asarray(w_bench, dtype=np.float64)
-    wp = np.zeros(n, dtype=np.float64) if w_prev is None else np.asarray(w_prev, dtype=np.float64)
+    wp = (
+        np.zeros(n, dtype=np.float64)
+        if w_prev is None
+        else np.asarray(w_prev, dtype=np.float64)
+    )
 
     lb = np.maximum(0.0, wb - cfg.max_active_weight)
     ub = np.minimum(cfg.max_weight, wb + cfg.max_active_weight)
@@ -180,9 +198,14 @@ def optimize_index_enhancement_weights(
 
     attempts = [
         ("optimal", cfg.max_industry_dev, cfg.max_mcap_dev, eff_turnover),
-        ("relaxed_turnover", cfg.max_industry_dev, cfg.max_mcap_dev, None),
-        ("relaxed_constraints", None, None, None),
     ]
+    if cfg.allow_relaxation:
+        attempts.extend(
+            [
+                ("relaxed_turnover", cfg.max_industry_dev, cfg.max_mcap_dev, None),
+                ("relaxed_constraints", None, None, None),
+            ]
+        )
     for status, ind_dev, mcap_dev, turn_cap in attempts:
         w_opt, ok = _solve_lp(
             alpha_f,
@@ -204,4 +227,8 @@ def optimize_index_enhancement_weights(
         if ok:
             return w_opt, status
 
-    return wp.copy(), "fallback_prev"
+    logger.warning(
+        "Index enhancement optimization infeasible (allow_relaxation=%s); retaining previous positions.",
+        cfg.allow_relaxation,
+    )
+    return wp.copy(), "infeasible_retained_prev"

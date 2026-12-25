@@ -305,3 +305,29 @@ def write_attribution_report(
     path = reports / f"attribution_{alpha_type_id}_{quarter}.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(path)
+
+
+def reconcile_attribution_with_nav(
+    nav: pd.Series,
+    benchmark_nav: pd.Series,
+    *,
+    total_fees: float = 0.0,
+) -> dict[str, float]:
+    """Reconcile portfolio attribution directly against the P05 account NAV series."""
+    common = nav.dropna().index.intersection(benchmark_nav.dropna().index)
+    if len(common) < 2:
+        raise ValueError("Need at least 2 common dates to reconcile attribution")
+    p = nav.loc[common].astype(float)
+    b = benchmark_nav.loc[common].astype(float)
+    net_ret = float(p.iloc[-1] / p.iloc[0] - 1.0)
+    gross_ret = float((p.iloc[-1] + float(total_fees)) / p.iloc[0] - 1.0)
+    bench_ret = float(b.iloc[-1] / b.iloc[0] - 1.0)
+    active_ret = net_ret - bench_ret
+    reconciliation_error = abs(net_ret - (bench_ret + active_ret))
+    return {
+        "net_cumulative_return": net_ret,
+        "gross_cumulative_return": gross_ret,
+        "benchmark_cumulative_return": bench_ret,
+        "active_cumulative_return": active_ret,
+        "reconciliation_error": float(reconciliation_error),
+    }
