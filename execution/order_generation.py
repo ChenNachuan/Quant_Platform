@@ -209,6 +209,15 @@ def round_to_lots_and_recheck_cash(
         if price <= 0:
             continue
 
+        if o["side"] == "BUY":
+            exec_px_raw = o.get("execution_price")
+            if exec_px_raw is not None:
+                exec_px = float(exec_px_raw)
+                if not math.isfinite(exec_px) or exec_px <= 0:
+                    continue
+                if bool(o.get("strict_limit", False)) and exec_px > price + 1e-12:
+                    continue
+
         if o["side"] == "SELL":
             avail_sell = sellable_remaining.get(ticker, 0)
             allowed_sell = (avail_sell // lot_size) * lot_size
@@ -325,11 +334,12 @@ def round_to_lots_and_recheck_cash(
     def _buy_cost(order: dict) -> float:
         if int(order["shares"]) <= 0:
             return 0.0
-        notional = order["shares"] * float(order["limit_price"])
+        buy_px = float(order.get("execution_price", order["limit_price"]))
+        notional = order["shares"] * buy_px
         fee = float(
             fee_model.compute(
                 "BUY",
-                float(order["limit_price"]),
+                buy_px,
                 int(order["shares"]),
                 str(order["ticker"]),
             )

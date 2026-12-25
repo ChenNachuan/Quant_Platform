@@ -137,6 +137,7 @@ class CrossSectionalBacktest:
         if hasattr(self._broker, "decision_date") and pending_decision_day is not None:
             self._broker.decision_date = pending_decision_day
 
+        eff_fee_model = fee_model or getattr(self._broker, "_fee_model", None)
         sells = [o for o in orders if o.get("side") == "SELL"]
         buys = [o for o in orders if o.get("side") == "BUY"]
 
@@ -148,7 +149,7 @@ class CrossSectionalBacktest:
                 acct_before.nav,
                 bars,
                 day,
-                fee_model=fee_model,
+                fee_model=eff_fee_model,
                 confirmed_cash_only=True,
             )
             if sells
@@ -157,18 +158,33 @@ class CrossSectionalBacktest:
         sell_fills = self._broker.submit_orders(checked_sells) if checked_sells else []
 
         # Re-read actual settled cash/holdings/nav after sell settlement before approving any buy.
+        # Attach execution-stage fill price (preserving original limit_price for traceability).
+        buys_exec: list[dict] = []
+        lookup_fn = getattr(self._broker, "_lookup_fill_price", None)
+        for o in buys:
+            item = dict(o)
+            exec_px = (
+                lookup_fn(item)
+                if callable(lookup_fn)
+                else get_latest_price(bars, str(item["ticker"]), day, field="open")
+            )
+            if exec_px is None:
+                continue
+            item["execution_price"] = float(exec_px)
+            buys_exec.append(item)
+
         acct_after = _BrokerAccount(self._broker)
         checked_buys = (
             round_to_lots_and_recheck_cash(
-                buys,
+                buys_exec,
                 acct_after,
                 acct_after.nav,
                 bars,
                 day,
-                fee_model=fee_model,
+                fee_model=eff_fee_model,
                 confirmed_cash_only=True,
             )
-            if buys
+            if buys_exec
             else []
         )
         buy_fills = self._broker.submit_orders(checked_buys) if checked_buys else []
