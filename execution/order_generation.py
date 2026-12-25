@@ -234,18 +234,29 @@ def round_to_lots_and_recheck_cash(
     available_cash = float(getattr(account, "cash", 0.0))
     for o in checked:
         if o["side"] == "SELL":
-            if confirmed_cash_only and str(o.get("status", "")).upper() not in (
+            if bool(o.get("already_settled", False)):
+                continue
+            status_u = str(o.get("status", "")).upper()
+            if confirmed_cash_only and status_u not in (
                 "FILLED",
                 "PARTIAL",
                 "PARTIAL_FILLED",
             ):
                 continue
-            notional = o["shares"] * float(o["limit_price"])
-            fee = float(
-                fee_model.compute(
-                    "SELL", float(o["limit_price"]), int(o["shares"]), str(o["ticker"])
+            exec_shares = float(o.get("filled_shares", o["shares"]))
+            exec_price = float(o.get("fill_price", o["limit_price"]))
+            if exec_shares <= 0 or exec_price <= 0:
+                continue
+            raw_fee = o.get("fee", o.get("commission"))
+            if raw_fee is not None:
+                fee = float(raw_fee)
+            else:
+                fee = float(
+                    fee_model.compute(
+                        "SELL", exec_price, int(exec_shares), str(o["ticker"])
+                    )
                 )
-            )
+            notional = exec_shares * exec_price
             available_cash += max(0.0, notional - fee)
 
     def _buy_cost(order: dict) -> float:
