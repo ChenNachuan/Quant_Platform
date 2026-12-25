@@ -144,15 +144,28 @@ def round_to_lots_and_recheck_cash(
     max_weight: float | None = None,
     lot_size: int = 100,
     asset_type: str = "stock",
+    confirmed_cash_only: bool = False,
 ) -> list[dict]:
-    """Round orders to lots, enforce cumulative caps & real sellable holdings, and recheck cash."""
-    del bars, asof, asset_type
+    """Round orders to lots, enforce tradability/caps/sellable holdings, and recheck cash."""
+    del asset_type
     _validate_nav(nav)
     _validate_lot_size(lot_size)
     if fee_model is None:
         from execution.fee_model import FeeModel
 
         fee_model = FeeModel()
+
+    asof_date = pd.Timestamp(asof).date()
+    bar_by_ticker: dict[str, dict] = {}
+    if (
+        bars is not None
+        and not bars.empty
+        and {"date", "ticker"}.issubset(bars.columns)
+    ):
+        day_mask = pd.to_datetime(bars["date"]).dt.date == asof_date
+        day_bars = bars.loc[day_mask]
+        for row in day_bars.to_dict("records"):
+            bar_by_ticker[str(row["ticker"])] = row
 
     holdings = _holdings_map(account) if hasattr(account, "holdings") else {}
     locked_raw = getattr(account, "locked_holdings", None) or {}
@@ -164,7 +177,25 @@ def round_to_lots_and_recheck_cash(
     checked: list[dict] = []
     for raw in orders:
         o = dict(raw)
+        status = str(o.get("status", "")).upper()
+        if status in ("REJECTED", "CANCELLED"):
+            continue
         ticker = str(o["ticker"])
+        bar = bar_by_ticker.get(ticker)
+        if bar is None:
+            continue
+        vol = bar.get("volume", None)
+        if vol is not None:
+            vol_num = pd.to_numeric(vol, errors="coerce")
+            if pd.isna(vol_num) or float(vol_num) <= 0.0:
+                continue
+        if bool(bar.get("suspended", False)) or bool(bar.get("is_suspended", False)):
+            continue
+        if o["side"] == "BUY" and bool(bar.get("limit_up", False)):
+            continue
+        if o["side"] == "SELL" and bool(bar.get("limit_down", False)):
+            continue
+
         rounded_shares = int(o["shares"] // lot_size) * lot_size
         if rounded_shares <= 0:
             continue
@@ -203,6 +234,12 @@ def round_to_lots_and_recheck_cash(
     available_cash = float(getattr(account, "cash", 0.0))
     for o in checked:
         if o["side"] == "SELL":
+            if confirmed_cash_only and str(o.get("status", "")).upper() not in (
+                "FILLED",
+                "PARTIAL",
+                "PARTIAL_FILLED",
+            ):
+                continue
             notional = o["shares"] * float(o["limit_price"])
             fee = float(
                 fee_model.compute(
