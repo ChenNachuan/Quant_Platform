@@ -119,6 +119,67 @@ class CrossSectionalBacktest:
             "fills": fills,
         }
 
+    def _execute_with_recheck_cash(
+        self,
+        day: date,
+        pending_decision_day: date | None,
+        pending_weights: dict[str, float],
+        orders: list[dict],
+        bars: pd.DataFrame,
+        *,
+        fee_model=None,
+    ) -> dict:
+        """Two-stage constrained execution: recheck/execute sells, read settled cash, recheck/execute buys."""
+        from execution.order_generation import round_to_lots_and_recheck_cash
+
+        if hasattr(self._broker, "fill_date"):
+            self._broker.fill_date = day
+        if hasattr(self._broker, "decision_date") and pending_decision_day is not None:
+            self._broker.decision_date = pending_decision_day
+
+        sells = [o for o in orders if o.get("side") == "SELL"]
+        buys = [o for o in orders if o.get("side") == "BUY"]
+
+        acct_before = _BrokerAccount(self._broker)
+        checked_sells = (
+            round_to_lots_and_recheck_cash(
+                sells,
+                acct_before,
+                acct_before.nav,
+                bars,
+                day,
+                fee_model=fee_model,
+                confirmed_cash_only=True,
+            )
+            if sells
+            else []
+        )
+        sell_fills = self._broker.submit_orders(checked_sells) if checked_sells else []
+
+        # Re-read actual settled cash/holdings/nav after sell settlement before approving any buy.
+        acct_after = _BrokerAccount(self._broker)
+        checked_buys = (
+            round_to_lots_and_recheck_cash(
+                buys,
+                acct_after,
+                acct_after.nav,
+                bars,
+                day,
+                fee_model=fee_model,
+                confirmed_cash_only=True,
+            )
+            if buys
+            else []
+        )
+        buy_fills = self._broker.submit_orders(checked_buys) if checked_buys else []
+        return {
+            "date": pending_decision_day,
+            "fill_date": day,
+            "weights": pending_weights,
+            "orders": checked_sells + checked_buys,
+            "fills": list(sell_fills) + list(buy_fills),
+        }
+
     def run(
         self,
         strategy: BaseCrossStrategy,
@@ -127,6 +188,8 @@ class CrossSectionalBacktest:
         *,
         corporate_actions: list | None = None,
         defer_fills: bool = False,
+        recheck_cash: bool = False,
+        fee_model=None,
     ) -> list[dict]:
         """按每个交易日推进估值与公司行动，调仓频率独立于估值频率。"""
         from execution.ledger import resolve_effective_corporate_actions
@@ -163,11 +226,23 @@ class CrossSectionalBacktest:
                 synced_orders = self._adjust_pending_orders_for_corporate_actions(
                     pending_orders, applied_ex_actions, day=day
                 )
-                results.append(
-                    self._submit_deferred(
-                        day, pending_decision_day, pending_weights, synced_orders
+                if recheck_cash:
+                    results.append(
+                        self._execute_with_recheck_cash(
+                            day,
+                            pending_decision_day,
+                            pending_weights,
+                            synced_orders,
+                            bars,
+                            fee_model=fee_model,
+                        )
                     )
-                )
+                else:
+                    results.append(
+                        self._submit_deferred(
+                            day, pending_decision_day, pending_weights, synced_orders
+                        )
+                    )
                 pending_orders = []
                 pending_decision_day = None
                 pending_weights = {}
@@ -215,15 +290,22 @@ class CrossSectionalBacktest:
                     target_df = _weights_frame(weights)
                     orders = generate_orders(target_df, account, account.nav, bars, day)
                     _advance_fill_clock(self._broker, day, dates)
-                    fills = self._broker.submit_orders(orders)
-                    results.append(
-                        {
-                            "date": day,
-                            "weights": weights,
-                            "orders": orders,
-                            "fills": fills,
-                        }
-                    )
+                    if recheck_cash:
+                        results.append(
+                            self._execute_with_recheck_cash(
+                                day, day, weights, orders, bars, fee_model=fee_model
+                            )
+                        )
+                    else:
+                        fills = self._broker.submit_orders(orders)
+                        results.append(
+                            {
+                                "date": day,
+                                "weights": weights,
+                                "orders": orders,
+                                "fills": fills,
+                            }
+                        )
 
         self.nav_series = pd.Series(nav_by_date, dtype="float64")
         return results
