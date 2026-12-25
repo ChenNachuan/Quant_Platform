@@ -157,12 +157,53 @@ def process_single_day(
         raise ValueError(
             f"events table missing required trade_date column: {parquet_path}"
         )
+    rows, total_event_rows = _compute_events_rows(
+        pf,
+        parquet_path,
+        trade_date=trade_date,
+        target_date_str=target_date_str,
+        trades_by_key=trades_by_key,
+        empty_trades=empty_trades,
+        oe=oe,
+        snapshot_interval_ms=snapshot_interval_ms,
+        tick_size=tick_size,
+    )
+    if total_event_rows == 0:
+        if not trades_df.empty:
+            raise ValueError(
+                f"Invalid empty events table with non-empty trades for {target_date_str}: {parquet_path}"
+            )
+        return pd.DataFrame(columns=["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES])
+    if not rows:
+        raise ValueError(
+            f"Non-empty events produced empty microstructure output for {target_date_str}: {parquet_path}"
+        )
+    out = pd.DataFrame(rows, columns=["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES])
+    return out.drop_duplicates(subset=["date", "ticker"], keep="last").reset_index(
+        drop=True
+    )
+
+
+def _compute_events_rows(
+    pf: pq.ParquetFile,
+    parquet_path: Path,
+    *,
+    trade_date: pd.Timestamp,
+    target_date_str: str,
+    trades_by_key: dict[tuple[str, str], pd.DataFrame],
+    empty_trades: pd.DataFrame,
+    oe: object,
+    snapshot_interval_ms: int,
+    tick_size: int,
+) -> tuple[list[dict[str, object]], int]:
     rows: list[dict[str, object]] = []
+    total_event_rows = 0
 
     for rg_idx in range(pf.num_row_groups):
         table = pf.read_row_group(rg_idx, columns=_EVENT_COLS)
         if table.num_rows == 0:
             continue
+        total_event_rows += table.num_rows
         _validate_trade_date_series(
             table.column("trade_date").to_pandas(),
             expected_date=trade_date,
@@ -278,12 +319,7 @@ def process_single_day(
             res["ticker"] = tk_str
             rows.append(res)
 
-    if not rows:
-        return pd.DataFrame(columns=["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES])
-    out = pd.DataFrame(rows, columns=["date", "ticker", *MICROSTRUCTURE_FACTOR_NAMES])
-    return out.drop_duplicates(subset=["date", "ticker"], keep="last").reset_index(
-        drop=True
-    )
+    return rows, total_event_rows
 
 
 def _process_and_cache_day(
@@ -430,12 +466,34 @@ def main() -> None:
         print("No event files found for the requested range.", flush=True)
         return
 
-    full = pd.concat(
-        [pd.read_parquet(p) for p in selected_cache_files], ignore_index=True
-    )
-    full["date"] = pd.to_datetime(full["date"])
+    non_empty_frames: list[pd.DataFrame] = []
+    for path, cache_file in zip(files, selected_cache_files):
+        day_df = pd.read_parquet(cache_file)
+        if day_df.empty:
+            print(
+                f"Skipping empty day {path.stem} (no events/trades); existing history preserved.",
+                flush=True,
+            )
+            continue
+        day_df["date"] = pd.to_datetime(day_df["date"]).dt.normalize()
+        expected_dt = pd.Timestamp(path.stem).normalize()
+        if not (day_df["date"] == expected_dt).all():
+            raise ValueError(
+                f"Cached factor frame date mismatch for {path.stem}: {cache_file}"
+            )
+        non_empty_frames.append(day_df)
+
+    if not non_empty_frames:
+        print(
+            "No non-empty factor rows produced; existing history left unchanged.",
+            flush=True,
+        )
+        return
+
+    full = pd.concat(non_empty_frames, ignore_index=True)
+    full["date"] = pd.to_datetime(full["date"]).dt.normalize()
     full = full.sort_values(["date", "ticker"], kind="mergesort").reset_index(drop=True)
-    processed_dates = sorted({pd.Timestamp(p.stem).normalize() for p in files})
+    processed_dates = sorted(pd.to_datetime(full["date"]).dt.normalize().unique())
 
     for name in MICROSTRUCTURE_FACTOR_NAMES:
         factor_df = full[["date", "ticker", name]].copy()

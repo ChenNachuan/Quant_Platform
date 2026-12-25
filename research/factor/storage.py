@@ -453,6 +453,7 @@ def save_factor_replace_range(
     start: str | pd.Timestamp | None = None,
     end: str | pd.Timestamp | None = None,
     dates: Iterable[str | pd.Timestamp] | None = None,
+    allow_empty_delete: bool = False,
     data_sources: Iterable[str] | None = None,
     data_hash: str | None = None,
 ) -> None:
@@ -463,12 +464,28 @@ def save_factor_replace_range(
     out_dir = _version_dir(base_dir, factor.name, factor.version, frequency=freq)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if data.empty and not allow_empty_delete:
+        raise ValueError(
+            "save_factor_replace_range refuses to delete history with empty result "
+            "unless allow_empty_delete=True"
+        )
+
     replace_dates: pd.DatetimeIndex | None = None
     if dates is not None:
         raw_dates = list(dates)
         if not raw_dates and data.empty:
             return
         replace_dates = pd.DatetimeIndex(pd.to_datetime(raw_dates)).normalize().unique()
+        if not allow_empty_delete:
+            present_dates = pd.DatetimeIndex(data["date"]).normalize().unique()
+            missing = sorted(
+                d.strftime("%Y-%m-%d") for d in replace_dates.difference(present_dates)
+            )
+            if missing:
+                raise ValueError(
+                    "save_factor_replace_range refuses to delete dates missing from "
+                    f"non-empty result unless allow_empty_delete=True: {missing}"
+                )
         range_parts = set(
             _partition_keys(pd.Series(replace_dates), frequency=freq).tolist()
         )
