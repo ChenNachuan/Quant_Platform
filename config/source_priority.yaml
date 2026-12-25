@@ -138,6 +138,9 @@ cn_stock_tick_l2:
 cn_stock_orderflow_events:
   priority: [qdc]
 
+cn_stock_orderflow_trades:
+  priority: [qdc]
+
 cn_stock_orderflow_snapshots:
   priority: [qdc]
 
