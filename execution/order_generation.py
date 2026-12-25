@@ -255,7 +255,7 @@ def round_to_lots_and_recheck_cash(
     # ONLY unsettled fills from current sellable_remaining BEFORE approving any new sell.
     sellable_now: dict[str, int] = dict(sellable_remaining)
     unsettled_filled_by_ticker: dict[str, float] = {}
-    all_filled_by_ticker: dict[str, float] = {}
+    batch_snapshot_filled_by_ticker: dict[str, float] = {}
 
     def _is_sell_fill_report(order: dict) -> bool:
         return order.get("side") == "SELL" and (
@@ -399,7 +399,29 @@ def round_to_lots_and_recheck_cash(
                         )
                 deltas.append((o, delta))
 
-        # Order-level & ticker-level cap checks (still preserving B3 caps).
+        # Resolve per-order snapshot vs shared batch submission_sellable (isolated scopes).
+        distinct_order_snaps = {
+            float(o["sellable_at_submit"])
+            for o in group_items
+            if o.get("sellable_at_submit") is not None
+        }
+        if len(distinct_order_snaps) > 1:
+            raise ValueError(
+                f"Conflicting sellable_at_submit for order_id={oid!r}: "
+                f"{sorted(distinct_order_snaps)}"
+            )
+        group_ticker = str(group_items[0]["ticker"])
+        if len(distinct_order_snaps) == 1:
+            order_snapshot: float | None = next(iter(distinct_order_snaps))
+            uses_shared_batch_snapshot = False
+        elif submission_sellable is not None and group_ticker in submission_sellable:
+            order_snapshot = float(submission_sellable[group_ticker])
+            uses_shared_batch_snapshot = True
+        else:
+            order_snapshot = None
+            uses_shared_batch_snapshot = False
+
+        # Order-level & ticker-level cap checks (preserving B3 & isolating B5 snapshots).
         order_total_filled = 0.0
         for o, delta in deltas:
             ticker = str(o["ticker"])
@@ -407,23 +429,16 @@ def round_to_lots_and_recheck_cash(
             rounded_shares = int(submitted_shares // lot_size) * lot_size
             is_settled = bool(o.get("already_settled", False))
 
-            if o.get("sellable_at_submit") is not None:
-                submit_snapshot: float | None = float(o["sellable_at_submit"])
-            elif submission_sellable is not None and ticker in submission_sellable:
-                submit_snapshot = float(submission_sellable[ticker])
-            else:
-                submit_snapshot = None
-
             sellable_cap: float | None = (
-                submit_snapshot
-                if submit_snapshot is not None
+                order_snapshot
+                if order_snapshot is not None
                 else (None if is_settled else float(sellable_now.get(ticker, 0)))
             )
 
             order_cap_f = float(rounded_shares)
-            if submit_snapshot is not None:
+            if order_snapshot is not None:
                 order_cap_f = min(
-                    order_cap_f, float((int(submit_snapshot) // lot_size) * lot_size)
+                    order_cap_f, float((int(order_snapshot) // lot_size) * lot_size)
                 )
 
             if sellable_cap is not None and delta > sellable_cap + 1e-9:
@@ -449,15 +464,6 @@ def round_to_lots_and_recheck_cash(
                     f"for order_id={oid!r}"
                 )
 
-            all_filled_by_ticker[ticker] = all_filled_by_ticker.get(ticker, 0.0) + delta
-            if (
-                submit_snapshot is not None
-                and all_filled_by_ticker[ticker] > submit_snapshot + 1e-9
-            ):
-                raise ValueError(
-                    f"Total sell filled_shares ({all_filled_by_ticker[ticker]}) exceeds "
-                    f"submission sellable snapshot ({submit_snapshot}) for {ticker}"
-                )
             if not is_settled:
                 unsettled_filled_by_ticker[ticker] = (
                     unsettled_filled_by_ticker.get(ticker, 0.0) + delta
@@ -477,6 +483,19 @@ def round_to_lots_and_recheck_cash(
                 continue
             o["shares"] = int(round(order_cap_f))
             checked_fills.append(o)
+
+        # Cross-order batch snapshot check ONLY for orders using shared submission_sellable.
+        if uses_shared_batch_snapshot and order_snapshot is not None:
+            batch_snapshot_filled_by_ticker[group_ticker] = (
+                batch_snapshot_filled_by_ticker.get(group_ticker, 0.0)
+                + order_total_filled
+            )
+            if batch_snapshot_filled_by_ticker[group_ticker] > order_snapshot + 1e-9:
+                raise ValueError(
+                    f"Total sell filled_shares ({batch_snapshot_filled_by_ticker[group_ticker]}) "
+                    f"exceeds shared submission sellable snapshot ({order_snapshot}) "
+                    f"for {group_ticker}"
+                )
 
     # Phase B: Approve NEW sell orders strictly against remaining current sellable_remaining
     # (NEVER boosted by submission_sellable!).
