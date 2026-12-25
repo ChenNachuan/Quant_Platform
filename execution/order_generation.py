@@ -176,7 +176,6 @@ def round_to_lots_and_recheck_cash(
         t: max(0, int(qty) - int(locked_raw.get(t, 0))) for t, qty in holdings.items()
     }
     approved_buy_shares: dict[str, int] = {}
-    reserved_sell_by_order: dict[str, int] = {}
     cum_filled_by_order: dict[str, float] = {}
 
     # Pre-pass: normalize & merge duplicate SELL fill reports BEFORE reserving or budgeting.
@@ -247,28 +246,194 @@ def round_to_lots_and_recheck_cash(
                 merged_sell_idx[dedup_key] = len(normalized_orders)
         normalized_orders.append(o)
 
-    checked: list[dict] = []
-    for raw in normalized_orders:
-        o = dict(raw)
-        status = str(o.get("status", "")).upper()
-        if status in ("REJECTED", "CANCELLED"):
-            continue
-        ticker = str(o["ticker"])
+    # Separate SELL fill reports from new SELL orders and BUY orders.
+    # Phase A: Validate all SELL fill reports (historical & unsettled) and deduct
+    # ONLY unsettled fills from current sellable_remaining BEFORE approving any new sell.
+    sellable_now: dict[str, int] = dict(sellable_remaining)
+    cum_filled_by_order: dict[str, float] = {}
+    unsettled_filled_by_ticker: dict[str, float] = {}
+    all_filled_by_ticker: dict[str, float] = {}
+    order_submit_cap_by_order: dict[str, float] = {}
+
+    def _is_sell_fill_report(order: dict) -> bool:
+        return order.get("side") == "SELL" and (
+            order.get("filled_shares") is not None
+            or order.get("cumulative_filled_shares") is not None
+        )
+
+    def _bar_is_tradable(order: dict) -> tuple[bool, dict | None]:
+        ticker = str(order["ticker"])
         bar = bar_by_ticker.get(ticker)
         if bar is None:
-            continue
+            return False, None
         vol = bar.get("volume", None)
         if vol is not None:
             vol_num = pd.to_numeric(vol, errors="coerce")
             if pd.isna(vol_num) or float(vol_num) <= 0.0:
-                continue
+                return False, None
         if bool(bar.get("suspended", False)) or bool(bar.get("is_suspended", False)):
+            return False, None
+        if order["side"] == "BUY" and bool(bar.get("limit_up", False)):
+            return False, None
+        if order["side"] == "SELL" and bool(bar.get("limit_down", False)):
+            return False, None
+        return True, bar
+
+    checked_fills: list[dict] = []
+    for raw in normalized_orders:
+        o = dict(raw)
+        if not _is_sell_fill_report(o):
             continue
-        if o["side"] == "BUY" and bool(bar.get("limit_up", False)):
+        status = str(o.get("status", "")).upper()
+        if status in ("REJECTED", "CANCELLED"):
             continue
-        if o["side"] == "SELL" and bool(bar.get("limit_down", False)):
+        tradable, _ = _bar_is_tradable(o)
+        if not tradable:
+            continue
+        ticker = str(o["ticker"])
+        submitted_shares = int(o["shares"])
+        rounded_shares = int(submitted_shares // lot_size) * lot_size
+        if rounded_shares <= 0 or float(o["limit_price"]) <= 0:
             continue
 
+        oid = str(o["order_id"]) if o.get("order_id") is not None else None
+        raw_filled = o.get("filled_shares")
+        raw_cum = o.get("cumulative_filled_shares")
+        is_settled = bool(o.get("already_settled", False))
+
+        if o.get("sellable_at_submit") is not None:
+            submit_snapshot: float | None = float(o["sellable_at_submit"])
+        elif submission_sellable is not None and ticker in submission_sellable:
+            submit_snapshot = float(submission_sellable[ticker])
+        else:
+            submit_snapshot = None
+
+        sellable_cap: float | None = (
+            submit_snapshot
+            if submit_snapshot is not None
+            else (None if is_settled else float(sellable_now.get(ticker, 0)))
+        )
+
+        # Single-order cap against submitted qty and submission snapshot (when present)
+        order_cap_f = float(rounded_shares)
+        if submit_snapshot is not None:
+            order_cap_f = min(
+                order_cap_f, float((int(submit_snapshot) // lot_size) * lot_size)
+            )
+        if oid is not None:
+            order_submit_cap_by_order.setdefault(oid, order_cap_f)
+            order_cap_f = min(order_cap_f, order_submit_cap_by_order[oid])
+
+        if raw_filled is not None:
+            reported_filled = float(raw_filled)
+            if not math.isfinite(reported_filled) or reported_filled < 0:
+                raise ValueError(
+                    f"Invalid filled_shares ({raw_filled!r}) for SELL {ticker}"
+                )
+            if reported_filled > submitted_shares + 1e-9:
+                raise ValueError(
+                    f"Sell filled_shares ({reported_filled}) exceeds submitted order quantity "
+                    f"({submitted_shares}) for {ticker}"
+                )
+            if sellable_cap is not None and reported_filled > sellable_cap + 1e-9:
+                raise ValueError(
+                    f"Sell filled_shares ({reported_filled}) exceeds sellable quantity "
+                    f"({sellable_cap}) for {ticker}"
+                )
+            if oid is not None:
+                prev_cum = cum_filled_by_order.get(oid, 0.0)
+                new_cum = prev_cum + reported_filled
+                if raw_cum is not None:
+                    cum_reported = float(raw_cum)
+                    if not math.isfinite(cum_reported):
+                        raise ValueError(
+                            f"Invalid cumulative_filled_shares ({raw_cum!r}) for SELL {ticker}"
+                        )
+                    if abs(new_cum - cum_reported) > 1e-6:
+                        raise ValueError(
+                            f"Inconsistent filled_shares and cumulative_filled_shares for "
+                            f"order_id={oid!r}: {prev_cum} + {reported_filled} != {cum_reported}"
+                        )
+                if new_cum > order_cap_f + 1e-9 or new_cum > submitted_shares + 1e-9:
+                    raise ValueError(
+                        f"Cumulative sell filled_shares ({new_cum}) exceeds approved order "
+                        f"quantity ({min(order_cap_f, float(submitted_shares))}) for order_id={oid!r}"
+                    )
+                cum_filled_by_order[oid] = new_cum
+            elif raw_cum is not None:
+                cum_reported = float(raw_cum)
+                if not math.isfinite(cum_reported):
+                    raise ValueError(
+                        f"Invalid cumulative_filled_shares ({raw_cum!r}) for SELL {ticker}"
+                    )
+                if abs(reported_filled - cum_reported) > 1e-6:
+                    raise ValueError(
+                        f"Inconsistent filled_shares ({reported_filled}) and "
+                        f"cumulative_filled_shares ({cum_reported}) for SELL {ticker}"
+                    )
+
+            # Cross-order ticker-level fill caps
+            all_filled_by_ticker[ticker] = (
+                all_filled_by_ticker.get(ticker, 0.0) + reported_filled
+            )
+            if (
+                submit_snapshot is not None
+                and all_filled_by_ticker[ticker] > submit_snapshot + 1e-9
+            ):
+                raise ValueError(
+                    f"Total sell filled_shares ({all_filled_by_ticker[ticker]}) exceeds "
+                    f"submission sellable snapshot ({submit_snapshot}) for {ticker}"
+                )
+            if not is_settled:
+                unsettled_filled_by_ticker[ticker] = (
+                    unsettled_filled_by_ticker.get(ticker, 0.0) + reported_filled
+                )
+                cur_avail = float(sellable_now.get(ticker, 0))
+                if unsettled_filled_by_ticker[ticker] > cur_avail + 1e-9:
+                    raise ValueError(
+                        f"Total unsettled sell filled_shares ({unsettled_filled_by_ticker[ticker]}) "
+                        f"exceeds current sellable quantity ({cur_avail}) for {ticker}"
+                    )
+                sellable_remaining[ticker] = max(
+                    0,
+                    int(round(cur_avail - unsettled_filled_by_ticker[ticker])),
+                )
+
+        if raw_cum is not None:
+            cum_reported = float(raw_cum)
+            if (
+                not math.isfinite(cum_reported)
+                or cum_reported > submitted_shares + 1e-9
+            ):
+                raise ValueError(
+                    f"Cumulative sell filled_shares ({raw_cum!r}) exceeds submitted order "
+                    f"quantity ({submitted_shares}) for {ticker}"
+                )
+            if sellable_cap is not None and cum_reported > sellable_cap + 1e-9:
+                raise ValueError(
+                    f"Cumulative sell filled_shares ({cum_reported}) exceeds sellable quantity "
+                    f"({sellable_cap}) for {ticker}"
+                )
+
+        if order_cap_f <= 0:
+            continue
+        o["shares"] = int(round(order_cap_f))
+        checked_fills.append(o)
+
+    # Phase B: Approve NEW sell orders strictly against remaining current sellable_remaining
+    # (NEVER boosted by submission_sellable!).
+    checked_new: list[dict] = []
+    for raw in normalized_orders:
+        o = dict(raw)
+        if _is_sell_fill_report(o):
+            continue
+        status = str(o.get("status", "")).upper()
+        if status in ("REJECTED", "CANCELLED"):
+            continue
+        tradable, _ = _bar_is_tradable(o)
+        if not tradable:
+            continue
+        ticker = str(o["ticker"])
         submitted_shares = int(o["shares"])
         rounded_shares = int(submitted_shares // lot_size) * lot_size
         if rounded_shares <= 0:
@@ -277,7 +442,16 @@ def round_to_lots_and_recheck_cash(
         if price <= 0:
             continue
 
-        if o["side"] == "BUY":
+        if o["side"] == "SELL":
+            avail_sell = sellable_remaining.get(ticker, 0)
+            allowed_sell = (avail_sell // lot_size) * lot_size
+            approved_sell = min(rounded_shares, allowed_sell)
+            if approved_sell <= 0:
+                continue
+            sellable_remaining[ticker] = avail_sell - approved_sell
+            o["shares"] = approved_sell
+            checked_new.append(o)
+        elif o["side"] == "BUY":
             exec_px_raw = o.get("execution_price")
             if exec_px_raw is not None:
                 exec_px = float(exec_px_raw)
@@ -285,121 +459,6 @@ def round_to_lots_and_recheck_cash(
                     continue
                 if bool(o.get("strict_limit", False)) and exec_px > price + 1e-12:
                     continue
-
-        if o["side"] == "SELL":
-            order_id = o.get("order_id")
-            oid = str(order_id) if order_id is not None else None
-            raw_filled = o.get("filled_shares")
-            raw_cum = o.get("cumulative_filled_shares")
-            is_settled = bool(o.get("already_settled", False))
-
-            if o.get("sellable_at_submit") is not None:
-                submit_snapshot: float | None = float(o["sellable_at_submit"])
-            elif submission_sellable is not None and ticker in submission_sellable:
-                submit_snapshot = float(submission_sellable[ticker])
-            else:
-                submit_snapshot = None
-
-            # Order-level sellable cap (separated from post-settlement holdings when snapshot exists).
-            if oid is not None and oid in reserved_sell_by_order:
-                order_cap = reserved_sell_by_order[oid]
-            elif submit_snapshot is not None:
-                allowed_at_submit = (int(submit_snapshot) // lot_size) * lot_size
-                order_cap = min(rounded_shares, allowed_at_submit)
-                if oid is not None:
-                    reserved_sell_by_order[oid] = order_cap
-                # Only unsettled portions consume current sellable_remaining.
-                if not is_settled:
-                    avail_sell = sellable_remaining.get(ticker, 0)
-                    reserve_qty = (
-                        int(round(float(raw_filled)))
-                        if raw_filled is not None
-                        else order_cap
-                    )
-                    sellable_remaining[ticker] = max(
-                        0, avail_sell - min(reserve_qty, avail_sell)
-                    )
-            else:
-                avail_sell = sellable_remaining.get(ticker, 0)
-                allowed_sell = (avail_sell // lot_size) * lot_size
-                order_cap = min(rounded_shares, allowed_sell)
-                if oid is not None:
-                    reserved_sell_by_order[oid] = order_cap
-                if not is_settled:
-                    sellable_remaining[ticker] = avail_sell - order_cap
-
-            sellable_cap: float | None = (
-                submit_snapshot
-                if submit_snapshot is not None
-                else (None if is_settled else float(order_cap))
-            )
-
-            if raw_filled is not None:
-                reported_filled = float(raw_filled)
-                if not math.isfinite(reported_filled) or reported_filled < 0:
-                    raise ValueError(
-                        f"Invalid filled_shares ({raw_filled!r}) for SELL {ticker}"
-                    )
-                if reported_filled > submitted_shares + 1e-9:
-                    raise ValueError(
-                        f"Sell filled_shares ({reported_filled}) exceeds submitted order quantity "
-                        f"({submitted_shares}) for {ticker}"
-                    )
-                if sellable_cap is not None and reported_filled > sellable_cap + 1e-9:
-                    raise ValueError(
-                        f"Sell filled_shares ({reported_filled}) exceeds sellable quantity "
-                        f"({sellable_cap}) for {ticker}"
-                    )
-                if oid is not None:
-                    prev_cum = cum_filled_by_order.get(oid, 0.0)
-                    new_cum = prev_cum + reported_filled
-                    if raw_cum is not None:
-                        cum_reported = float(raw_cum)
-                        if not math.isfinite(cum_reported):
-                            raise ValueError(
-                                f"Invalid cumulative_filled_shares ({raw_cum!r}) for SELL {ticker}"
-                            )
-                        if abs(new_cum - cum_reported) > 1e-6:
-                            raise ValueError(
-                                f"Inconsistent filled_shares and cumulative_filled_shares for "
-                                f"order_id={oid!r}: {prev_cum} + {reported_filled} != {cum_reported}"
-                            )
-                    if new_cum > order_cap + 1e-9 or new_cum > submitted_shares + 1e-9:
-                        raise ValueError(
-                            f"Cumulative sell filled_shares ({new_cum}) exceeds approved order "
-                            f"quantity ({min(order_cap, submitted_shares)}) for order_id={oid!r}"
-                        )
-                    cum_filled_by_order[oid] = new_cum
-                elif raw_cum is not None:
-                    cum_reported = float(raw_cum)
-                    if not math.isfinite(cum_reported):
-                        raise ValueError(
-                            f"Invalid cumulative_filled_shares ({raw_cum!r}) for SELL {ticker}"
-                        )
-                    if abs(reported_filled - cum_reported) > 1e-6:
-                        raise ValueError(
-                            f"Inconsistent filled_shares ({reported_filled}) and "
-                            f"cumulative_filled_shares ({cum_reported}) for SELL {ticker}"
-                        )
-            if raw_cum is not None:
-                cum_reported = float(raw_cum)
-                if (
-                    not math.isfinite(cum_reported)
-                    or cum_reported > submitted_shares + 1e-9
-                ):
-                    raise ValueError(
-                        f"Cumulative sell filled_shares ({raw_cum!r}) exceeds submitted order "
-                        f"quantity ({submitted_shares}) for {ticker}"
-                    )
-                if sellable_cap is not None and cum_reported > sellable_cap + 1e-9:
-                    raise ValueError(
-                        f"Cumulative sell filled_shares ({cum_reported}) exceeds sellable quantity "
-                        f"({sellable_cap}) for {ticker}"
-                    )
-            rounded_shares = order_cap
-            if rounded_shares <= 0:
-                continue
-        elif o["side"] == "BUY":
             if max_weight is not None:
                 cur_shares = int(holdings.get(ticker, 0)) + approved_buy_shares.get(
                     ticker, 0
@@ -414,11 +473,10 @@ def round_to_lots_and_recheck_cash(
             approved_buy_shares[ticker] = (
                 approved_buy_shares.get(ticker, 0) + rounded_shares
             )
-        else:
-            continue
+            o["shares"] = rounded_shares
+            checked_new.append(o)
 
-        o["shares"] = rounded_shares
-        checked.append(o)
+    checked = checked_fills + checked_new
 
     available_cash = float(getattr(account, "cash", 0.0))
     for o in checked:
