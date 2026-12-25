@@ -445,6 +445,91 @@ def save_factor_full(
     )
 
 
+def save_factor_replace_range(
+    factor,
+    result,
+    base_dir: str | Path | None = None,
+    *,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
+    data_sources: Iterable[str] | None = None,
+    data_hash: str | None = None,
+) -> None:
+    """局部区间幂等替换写入当前版本目录，保留范围外的既有日期与跨年分区。"""
+    freq = _validate_storage_frequency(getattr(factor, "frequency", "daily"))
+    cols = resolved_output_columns(factor)
+    data = _normalise(result, cols, frequency=freq)
+    out_dir = _version_dir(base_dir, factor.name, factor.version, frequency=freq)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if start is None and end is None and data.empty:
+        return
+    r_start = pd.Timestamp(start) if start is not None else data["date"].min()
+    r_end = pd.Timestamp(end) if end is not None else data["date"].max()
+    if r_end < r_start:
+        raise ValueError(f"replace_range end ({r_end}) must be >= start ({r_start})")
+
+    # Compute affected partitions from [r_start, r_end] and new data
+    range_parts = set(
+        _partition_keys(
+            pd.Series(pd.date_range(r_start, r_end, freq="D")), frequency=freq
+        ).tolist()
+    )
+    if len(data):
+        data = data.assign(_part=_partition_keys(data["date"], freq))
+        data_by_part = {
+            part: chunk.drop(columns="_part")
+            for part, chunk in data.groupby("_part", sort=True)
+        }
+        data = data.drop(columns=["_part"])
+        affected_parts = sorted(range_parts | set(data_by_part))
+    else:
+        data_by_part = {}
+        affected_parts = sorted(range_parts)
+
+    for part in affected_parts:
+        path = out_dir / f"{part}.parquet"
+        new_chunk = data_by_part.get(part)
+        if path.exists():
+            stored = pd.read_parquet(path)
+            stored["date"] = pd.to_datetime(stored["date"], format="mixed")
+            kept = stored.loc[~stored["date"].between(r_start, r_end)].copy()
+            if new_chunk is not None and not new_chunk.empty:
+                merged = pd.concat([kept, new_chunk], ignore_index=True)
+            else:
+                merged = kept
+        elif new_chunk is not None and not new_chunk.empty:
+            merged = new_chunk.copy()
+        else:
+            continue
+
+        if merged.empty:
+            continue
+        merged = (
+            merged.drop_duplicates(["date", "ticker"], keep="last")
+            .sort_values(["date", "ticker"], kind="mergesort")
+            .reset_index(drop=True)
+        )
+        _write_partition(merged, path, cols, freq)
+
+    # Refresh metadata across all partitions currently on disk in out_dir
+    part_files = sorted(
+        p for p in out_dir.glob("*.parquet") if not p.name.startswith("._")
+    )
+    all_stored = (
+        pd.concat([pd.read_parquet(p) for p in part_files], ignore_index=True)
+        if part_files
+        else data
+    )
+    write_metadata(
+        out_dir,
+        factor,
+        all_stored,
+        data_sources=data_sources,
+        data_hash=data_hash,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 读取加载
 # ---------------------------------------------------------------------------

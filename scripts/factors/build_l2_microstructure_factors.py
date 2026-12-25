@@ -27,7 +27,10 @@ from factor_library.stock.orderflow_microstructure import (  # noqa: E402
     MICROSTRUCTURE_FACTOR_VERSION,
     compute_ticker_day_microstructure,
 )
-from research.factor.storage import save_factor_full  # noqa: E402
+from research.factor.storage import (  # noqa: E402
+    save_factor_full,
+    save_factor_replace_range,
+)
 
 _FACTORS_BY_NAME = {
     cls().name: cls()
@@ -224,20 +227,29 @@ def process_single_day(
     )
 
 
-def _process_and_cache_day(args_tuple: tuple[str, str, str]) -> tuple[str, int, float]:
-    path_str, trades_str, cache_str = args_tuple
+def _process_and_cache_day(
+    args_tuple: tuple[str, str, str, int, int],
+) -> tuple[str, int, float]:
+    path_str, trades_str, cache_str, snapshot_interval_ms, tick_size = args_tuple
     ev_path = Path(path_str)
     tr_path = Path(trades_str)
     cache_path = Path(cache_str)
     meta_path = cache_path.with_suffix(".meta.json")
     t0 = time.perf_counter()
-    day_df = process_single_day(ev_path, trades_path=tr_path)
+    day_df = process_single_day(
+        ev_path,
+        trades_path=tr_path,
+        snapshot_interval_ms=snapshot_interval_ms,
+        tick_size=tick_size,
+    )
     tmp_path = cache_path.with_suffix(".parquet.tmp")
     day_df.to_parquet(tmp_path, index=False)
     tmp_path.replace(cache_path)
     meta_payload = {
         "version": MICROSTRUCTURE_FACTOR_VERSION,
         "date": ev_path.stem,
+        "snapshot_interval_ms": snapshot_interval_ms,
+        "tick_size": tick_size,
         "events_fp": _file_fingerprint(ev_path),
         "trades_fp": _file_fingerprint(tr_path),
         "n_rows": len(day_df),
@@ -246,7 +258,14 @@ def _process_and_cache_day(args_tuple: tuple[str, str, str]) -> tuple[str, int, 
     return ev_path.stem, len(day_df), time.perf_counter() - t0
 
 
-def _cache_is_valid(cache_file: Path, ev_path: Path, tr_path: Path) -> bool:
+def _cache_is_valid(
+    cache_file: Path,
+    ev_path: Path,
+    tr_path: Path,
+    *,
+    snapshot_interval_ms: int = 3_000,
+    tick_size: int = 100,
+) -> bool:
     meta_file = cache_file.with_suffix(".meta.json")
     if not cache_file.exists() or not meta_file.exists() or not tr_path.exists():
         return False
@@ -257,6 +276,8 @@ def _cache_is_valid(cache_file: Path, ev_path: Path, tr_path: Path) -> bool:
     return (
         meta.get("version") == MICROSTRUCTURE_FACTOR_VERSION
         and meta.get("date") == ev_path.stem
+        and meta.get("snapshot_interval_ms") == snapshot_interval_ms
+        and meta.get("tick_size") == tick_size
         and meta.get("events_fp") == _file_fingerprint(ev_path)
         and meta.get("trades_fp") == _file_fingerprint(tr_path)
     )
@@ -270,7 +291,14 @@ def main() -> None:
     parser.add_argument("--end", default="2025-06-30")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--snapshot-interval-ms", type=int, default=3_000)
+    parser.add_argument("--tick-size", type=int, default=100)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--full-overwrite",
+        action="store_true",
+        help="Explicitly overwrite the entire factor version directory instead of replace_range.",
+    )
     args = parser.parse_args()
 
     data_root = get_data_root()
@@ -289,15 +317,29 @@ def main() -> None:
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    pending: list[tuple[str, str, str]] = []
+    pending: list[tuple[str, str, str, int, int]] = []
     selected_cache_files: list[Path] = []
     for path in files:
         tr_path = _resolve_trades_path(path, None)
         cache_file = cache_dir / f"{path.stem}.parquet"
         selected_cache_files.append(cache_file)
-        if args.resume and _cache_is_valid(cache_file, path, tr_path):
+        if args.resume and _cache_is_valid(
+            cache_file,
+            path,
+            tr_path,
+            snapshot_interval_ms=args.snapshot_interval_ms,
+            tick_size=args.tick_size,
+        ):
             continue
-        pending.append((str(path), str(tr_path), str(cache_file)))
+        pending.append(
+            (
+                str(path),
+                str(tr_path),
+                str(cache_file),
+                args.snapshot_interval_ms,
+                args.tick_size,
+            )
+        )
 
     t_all = time.perf_counter()
     print(
@@ -333,7 +375,15 @@ def main() -> None:
 
     for name in MICROSTRUCTURE_FACTOR_NAMES:
         factor_df = full[["date", "ticker", name]].copy()
-        save_factor_full(_FACTORS_BY_NAME[name], factor_df)
+        if args.full_overwrite:
+            save_factor_full(_FACTORS_BY_NAME[name], factor_df)
+        else:
+            save_factor_replace_range(
+                _FACTORS_BY_NAME[name],
+                factor_df,
+                start=args.start,
+                end=args.end,
+            )
         print(f"Saved {name}: {len(factor_df):,} rows", flush=True)
 
     print(
