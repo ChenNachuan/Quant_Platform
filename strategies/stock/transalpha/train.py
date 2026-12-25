@@ -876,135 +876,154 @@ def main(argv: list[str] | None = None) -> None:
         normalize_target=args.normalize_target,
         num_trials=args.num_trials,
     )
-    panel, features, bars = _load_experiment_panel(config)
-    panel = preprocess_features(panel, features, bars_daily=bars)
-    fit_only_panel = panel.loc[panel["date"] <= pd.Timestamp(config.train_end)]
-    features, dropped = prune_collinear_features(
-        fit_only_panel, features, config.collinearity_threshold
-    )
-    lgbm = train_lightgbm_baseline(
-        panel,
-        features,
-        train_end=config.train_end,
-        prediction_start=config.test_start,
-        params=config.lightgbm_params,
-        normalize_target=config.normalize_target,
-        require_maturity_metadata=True,
-    )
-    transalpha = train_transalpha(
-        panel,
-        features,
-        train_end=config.train_end,
-        prediction_start=config.test_start,
-        seq_len=config.seq_len,
-        d_model=config.d_model,
-        dropout=config.dropout,
-        tau=config.tau,
-        normalize_target=config.normalize_target,
-        activation=config.activation,
-        pool_mode=config.pool_mode,
-        use_temporal_decay=config.use_temporal_decay,
-        decay_init=config.decay_init,
-        lr=config.lr,
-        epochs=config.epochs,
-        weight_decay=config.weight_decay,
-        val_start=config.val_start,
-        val_end=config.val_end,
-        decay_half_life=config.decay_half_life,
-        early_stopping_patience=config.early_stopping_patience,
-        require_maturity_metadata=True,
-    )
-    targets = panel.loc[
-        panel["date"] >= pd.Timestamp(config.test_start), _KEYS + ["target"]
-    ]
-    lgbm_buf = evaluate_buffered_portfolio(
-        lgbm, targets, top_k=config.top_k, buffer_k=config.buffer_k
-    )
-    trans_buf = evaluate_buffered_portfolio(
-        transalpha, targets, top_k=config.top_k, buffer_k=config.buffer_k
-    )
-    n_oos_dates = max(int(targets["date"].nunique()), 2)
-    metrics = {
-        "lightgbm": evaluate_stratified_ic(lgbm, targets),
-        "transalpha": evaluate_stratified_ic(transalpha, targets),
-        "lightgbm_buffered": lgbm_buf,
-        "transalpha_buffered": trans_buf,
-        "transalpha_dsr": deflated_sharpe_ratio(
-            float(trans_buf["net_sharpe"]),
-            n_obs=n_oos_dates,
-            num_trials=config.num_trials,
-        ),
-        "dropped_features": dropped,
-    }
-    from execution.broker import SimBroker
-    from research.cross_sectional_backtest import CrossSectionalBacktest
-    from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
-
-    test_bars = bars.copy()
-    test_bars["date"] = pd.to_datetime(test_bars["date"])
-    test_bars = test_bars.loc[
-        test_bars["date"] >= pd.Timestamp(config.test_start)
-    ].copy()
-    bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
-    if len(bt_dates) >= 2:
-        broker = SimBroker({"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}})
-        strat = TransAlphaTopKStrategy(
-            transalpha, top_k=config.top_k, rebalance_freq=config.rebalance_freq
-        )
-        bt = CrossSectionalBacktest(broker)
-        bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
-        fills_rows = []
-        for step in bt_results:
-            for f in step.get("fills", []):
-                fills_rows.append(
-                    f
-                    if isinstance(f, dict)
-                    else getattr(f, "__dict__", {"fill": str(f)})
-                )
-        fills_df = pd.DataFrame(fills_rows)
-        nav_series = bt.nav_series
-    else:
-        fills_df = pd.DataFrame(columns=["date", "ticker", "side", "shares", "price"])
-        nav_series = pd.Series(dtype="float64")
-
-    manifest = freeze_manifest(
-        commit="local",
-        universe_asof=str(config.test_end),
-        features=tuple(features),
-        data_version=str(config.mode),
-        folds={
-            "train": [config.train_start, config.train_end],
-            "val": [config.val_start, config.val_end],
-            "test": [config.test_start, config.test_end],
-        },
-        label="forward_open_return_1d",
-        costs={"fee_model": "FeeModel"},
-        seeds=(int(config.lightgbm_params.get("random_state", 7)),),
-        model_name="TransAlpha",
-        feature_family=str(config.mode),
-        architecture_preset=config.architecture_preset,
-        effective_config=config.to_effective_dict(),
-        split_tag=args.split_tag,
-    )
-    run_id = new_run_id(manifest, args.experiment_id, str(config.mode))
+    guard: HoldoutGuard | None = None
+    eff_holdout_id: str | None = None
     if args.split_tag == "holdout":
-        HoldoutGuard(args.store_dir).claim_evaluation(
-            args.holdout_id or f"holdout_{config.test_start}_{config.test_end}",
+        eff_holdout_id = (
+            args.holdout_id or f"holdout_{config.test_start}_{config.test_end}"
+        )
+        guard = HoldoutGuard(args.store_dir)
+        guard.claim_evaluation(
+            eff_holdout_id,
             start=config.test_start,
             end=config.test_end,
-            run_id=run_id,
+            run_id=f"pending_{args.experiment_id}_{eff_holdout_id}",
         )
-    path = save_experiment_run(
-        args.store_dir,
-        run_id,
-        manifest,
-        config.to_effective_dict(),
-        transalpha,
-        fills_df,
-        nav_series,
-        metrics,
-    )
-    logger.info("TransAlpha experiment saved to %s", path)
+    try:
+        panel, features, bars = _load_experiment_panel(config)
+        if guard is not None and eff_holdout_id is not None:
+            guard.mark_status(eff_holdout_id, "accessed")
+        panel = preprocess_features(panel, features, bars_daily=bars)
+        fit_only_panel = panel.loc[panel["date"] <= pd.Timestamp(config.train_end)]
+        features, dropped = prune_collinear_features(
+            fit_only_panel, features, config.collinearity_threshold
+        )
+        lgbm = train_lightgbm_baseline(
+            panel,
+            features,
+            train_end=config.train_end,
+            prediction_start=config.test_start,
+            params=config.lightgbm_params,
+            normalize_target=config.normalize_target,
+            require_maturity_metadata=True,
+        )
+        transalpha = train_transalpha(
+            panel,
+            features,
+            train_end=config.train_end,
+            prediction_start=config.test_start,
+            seq_len=config.seq_len,
+            d_model=config.d_model,
+            dropout=config.dropout,
+            tau=config.tau,
+            normalize_target=config.normalize_target,
+            activation=config.activation,
+            pool_mode=config.pool_mode,
+            use_temporal_decay=config.use_temporal_decay,
+            decay_init=config.decay_init,
+            lr=config.lr,
+            epochs=config.epochs,
+            weight_decay=config.weight_decay,
+            val_start=config.val_start,
+            val_end=config.val_end,
+            decay_half_life=config.decay_half_life,
+            early_stopping_patience=config.early_stopping_patience,
+            require_maturity_metadata=True,
+        )
+        targets = panel.loc[
+            panel["date"] >= pd.Timestamp(config.test_start), _KEYS + ["target"]
+        ]
+        lgbm_buf = evaluate_buffered_portfolio(
+            lgbm, targets, top_k=config.top_k, buffer_k=config.buffer_k
+        )
+        trans_buf = evaluate_buffered_portfolio(
+            transalpha, targets, top_k=config.top_k, buffer_k=config.buffer_k
+        )
+        n_oos_dates = max(int(targets["date"].nunique()), 2)
+        metrics = {
+            "lightgbm": evaluate_stratified_ic(lgbm, targets),
+            "transalpha": evaluate_stratified_ic(transalpha, targets),
+            "lightgbm_buffered": lgbm_buf,
+            "transalpha_buffered": trans_buf,
+            "transalpha_dsr": deflated_sharpe_ratio(
+                float(trans_buf["net_sharpe"]),
+                n_obs=n_oos_dates,
+                num_trials=config.num_trials,
+            ),
+            "dropped_features": dropped,
+        }
+        from execution.broker import SimBroker
+        from research.cross_sectional_backtest import CrossSectionalBacktest
+        from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
+
+        test_bars = bars.copy()
+        test_bars["date"] = pd.to_datetime(test_bars["date"])
+        test_bars = test_bars.loc[
+            test_bars["date"] >= pd.Timestamp(config.test_start)
+        ].copy()
+        bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
+        if len(bt_dates) >= 2:
+            broker = SimBroker(
+                {"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}}
+            )
+            strat = TransAlphaTopKStrategy(
+                transalpha, top_k=config.top_k, rebalance_freq=config.rebalance_freq
+            )
+            bt = CrossSectionalBacktest(broker)
+            bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
+            fills_rows = []
+            for step in bt_results:
+                for f in step.get("fills", []):
+                    fills_rows.append(
+                        f
+                        if isinstance(f, dict)
+                        else getattr(f, "__dict__", {"fill": str(f)})
+                    )
+            fills_df = pd.DataFrame(fills_rows)
+            nav_series = bt.nav_series
+        else:
+            fills_df = pd.DataFrame(
+                columns=["date", "ticker", "side", "shares", "price"]
+            )
+            nav_series = pd.Series(dtype="float64")
+
+        manifest = freeze_manifest(
+            commit="local",
+            universe_asof=str(config.test_end),
+            features=tuple(features),
+            data_version=str(config.mode),
+            folds={
+                "train": [config.train_start, config.train_end],
+                "val": [config.val_start, config.val_end],
+                "test": [config.test_start, config.test_end],
+            },
+            label="forward_open_return_1d",
+            costs={"fee_model": "FeeModel"},
+            seeds=(int(config.lightgbm_params.get("random_state", 7)),),
+            model_name="TransAlpha",
+            feature_family=str(config.mode),
+            architecture_preset=config.architecture_preset,
+            effective_config=config.to_effective_dict(),
+            split_tag=args.split_tag,
+        )
+        run_id = new_run_id(manifest, args.experiment_id, str(config.mode))
+        path = save_experiment_run(
+            args.store_dir,
+            run_id,
+            manifest,
+            config.to_effective_dict(),
+            transalpha,
+            fills_df,
+            nav_series,
+            metrics,
+        )
+        if guard is not None and eff_holdout_id is not None:
+            guard.mark_status(eff_holdout_id, "completed")
+        logger.info("TransAlpha experiment saved to %s", path)
+    except Exception:
+        if guard is not None and eff_holdout_id is not None:
+            guard.mark_status(eff_holdout_id, "interrupted")
+        raise
 
 
 if __name__ == "__main__":

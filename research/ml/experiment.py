@@ -173,8 +173,33 @@ class HoldoutGuard:
                 "start": start_iso,
                 "end": end_iso,
                 "run_id": str(run_id),
+                "status": "reserved",
+                "reserved_at": datetime.now(timezone.utc).isoformat(),
                 "evaluated_at": datetime.now(timezone.utc).isoformat(),
             }
+            self._path.write_text(
+                json.dumps(registry, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+
+    def get_record(self, holdout_id: str) -> dict[str, str] | None:
+        """Return the stored registry record for ``holdout_id``, if any."""
+        return self._load().get(holdout_id)
+
+    def mark_status(
+        self,
+        holdout_id: str,
+        status: Literal["reserved", "accessed", "completed", "interrupted"],
+    ) -> None:
+        """Transition an existing holdout reservation status under file lock."""
+        if status not in ("reserved", "accessed", "completed", "interrupted"):
+            raise ValueError(f"Unsupported holdout status: {status!r}")
+        with FileLock(self._path):
+            registry = self._load()
+            if holdout_id not in registry:
+                raise KeyError(f"Unknown holdout_id: {holdout_id!r}")
+            registry[holdout_id]["status"] = status
+            registry[holdout_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._path.write_text(
                 json.dumps(registry, indent=2, sort_keys=True),
                 encoding="utf-8",
@@ -257,14 +282,31 @@ def run_model_family_comparison(
     val_start: str,
     val_end: str,
     test_start: str,
+    test_end: str | None = None,
     seq_len: int = 20,
     d_model: int = 64,
     epochs: int = 5,
     top_k: int = 50,
     buffer_k: int = 150,
     random_state: int = 7,
+    split_tag: SplitTag = "dev",
+    holdout_id: str | None = None,
 ) -> dict[str, Any]:
     """Run an executable model x feature-family matrix with paired-date comparison."""
+    guard: HoldoutGuard | None = None
+    eff_holdout_id: str | None = None
+    if split_tag == "holdout":
+        eff_end = test_end or str(pd.to_datetime(bars["date"]).max().date())
+        eff_holdout_id = holdout_id or f"holdout_{test_start}_{eff_end}"
+        guard = HoldoutGuard(store_dir)
+        guard.claim_evaluation(
+            eff_holdout_id,
+            start=test_start,
+            end=eff_end,
+            run_id=f"comparison_{eff_holdout_id}",
+        )
+        guard.mark_status(eff_holdout_id, "accessed")
+
     from execution.broker import SimBroker
     from research.backtest_metrics import (
         compare_paired_dates,
@@ -427,4 +469,6 @@ def run_model_family_comparison(
                 ),
             }
         )
+    if guard is not None and eff_holdout_id is not None:
+        guard.mark_status(eff_holdout_id, "completed")
     return {"runs": runs_out, "paired_comparisons": paired_comparisons}
