@@ -31,7 +31,11 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
 from core.asset_rules import validate_etf_ticker, validate_stock_ticker  # noqa: E402
-from data.orderflow_cleaner import CleaningStats, clean_ticker_directory  # noqa: E402
+from data.orderflow_cleaner import (  # noqa: E402
+    TRADES_COLUMNS,
+    CleaningStats,
+    clean_ticker_directory_with_trades,
+)
 from data.storage_schema import PARTITION_PATHS, SCHEMA  # noqa: E402
 
 
@@ -57,10 +61,12 @@ DEFAULT_TICKERS: tuple[str, ...] = (
 )
 DEFAULT_DATES: tuple[str, ...] = ("20250102", "20250103", "20250106")
 _ARCHIVE_DATE_RE = re.compile(r"^(\d{8})\.7z$")
-_ORDERFLOW_TABLES = tuple(
-    f"cn_{domain}_orderflow_{kind}"
-    for domain in ("stock", "etf")
-    for kind in ("events", "snapshots")
+_ORDERFLOW_TABLES = (
+    "cn_stock_orderflow_events",
+    "cn_stock_orderflow_trades",
+    "cn_stock_orderflow_snapshots",
+    "cn_etf_orderflow_events",
+    "cn_etf_orderflow_snapshots",
 )
 
 
@@ -259,8 +265,23 @@ class _StreamingParquetGroupWriter:
         self._writer.write_table(arrow_tbl.cast(self._schema))
         self.total_rows += len(df)
 
-    def finalize(self) -> int:
+    def finalize(self, *, write_empty_trades: bool = False) -> int:
         if self._writer is None:
+            if write_empty_trades and self.table_name == "cn_stock_orderflow_trades":
+                empty_df = pd.DataFrame(
+                    {
+                        col: pd.Series(
+                            dtype="object"
+                            if col in ("ticker", "exchange_trade_key", "side_source")
+                            else ("datetime64[ns]" if col == "trade_date" else "int64")
+                        )
+                        for col in TRADES_COLUMNS
+                    }
+                )
+                arrow_tbl = _df_to_arrow(empty_df, self.table_name)
+                self.out_path.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(arrow_tbl, self.tmp_path, compression=self.compression)
+                os.replace(self.tmp_path, self.out_path)
             return 0
         self._writer.close()
         self._writer = None
@@ -318,7 +339,11 @@ def process_day(
                 output_root, data_root, f"cn_{dom}_orderflow_{kind}", iso_date
             ).exists()
             for dom in requested_domains
-            for kind in ("events", "snapshots")
+            for kind in (
+                ("events", "snapshots", "trades")
+                if dom == "stock"
+                else ("events", "snapshots")
+            )
         )
         if existing:
             print(f"[{iso_date}] 已存在，跳过（使用 --overwrite 覆盖）", flush=True)
@@ -332,22 +357,37 @@ def process_day(
         if not domains_needed:
             print(f"[{iso_date}] 未发现有效股票或 ETF 目录，跳过", flush=True)
             return
-        target_paths = {
-            dom: (
-                _output_path(
-                    output_root, data_root, f"cn_{dom}_orderflow_events", iso_date
-                ),
-                _output_path(
-                    output_root, data_root, f"cn_{dom}_orderflow_snapshots", iso_date
-                ),
-            )
-            for dom in domains_needed
-        }
+        target_paths: dict[str, tuple[Path, ...]] = {}
+        for dom in domains_needed:
+            if dom == "stock":
+                target_paths[dom] = (
+                    _output_path(
+                        output_root, data_root, "cn_stock_orderflow_events", iso_date
+                    ),
+                    _output_path(
+                        output_root, data_root, "cn_stock_orderflow_snapshots", iso_date
+                    ),
+                    _output_path(
+                        output_root, data_root, "cn_stock_orderflow_trades", iso_date
+                    ),
+                )
+            else:
+                target_paths[dom] = (
+                    _output_path(
+                        output_root, data_root, f"cn_{dom}_orderflow_events", iso_date
+                    ),
+                    _output_path(
+                        output_root,
+                        data_root,
+                        f"cn_{dom}_orderflow_snapshots",
+                        iso_date,
+                    ),
+                )
         if not overwrite:
             completed_domains = {
                 dom
-                for dom, (ev_path, sn_path) in target_paths.items()
-                if ev_path.exists() and sn_path.exists()
+                for dom, paths in target_paths.items()
+                if all(p.exists() for p in paths)
             }
             if completed_domains:
                 available_tickers = [
@@ -363,50 +403,72 @@ def process_day(
                     )
                     return
                 target_paths = {dom: target_paths[dom] for dom in domains_needed}
-        event_writers = {
-            dom: _StreamingParquetGroupWriter(
-                target_paths[dom][0],
-                table_name=f"cn_{dom}_orderflow_events",
-                compression=compression,
-            )
-            for dom in domains_needed
-        }
-        snap_writers = {
-            dom: _StreamingParquetGroupWriter(
-                target_paths[dom][1],
-                table_name=f"cn_{dom}_orderflow_snapshots",
-                compression=compression,
-            )
-            for dom in domains_needed
-        }
+        event_writers: dict[str, _StreamingParquetGroupWriter] = {}
+        snap_writers: dict[str, _StreamingParquetGroupWriter] = {}
+        trade_writers: dict[str, _StreamingParquetGroupWriter] = {}
+        for dom in domains_needed:
+            paths = target_paths[dom]
+            if overwrite or not paths[0].exists():
+                event_writers[dom] = _StreamingParquetGroupWriter(
+                    paths[0],
+                    table_name=f"cn_{dom}_orderflow_events",
+                    compression=compression,
+                )
+            if overwrite or not paths[1].exists():
+                snap_writers[dom] = _StreamingParquetGroupWriter(
+                    paths[1],
+                    table_name=f"cn_{dom}_orderflow_snapshots",
+                    compression=compression,
+                )
+            if dom == "stock" and (overwrite or not paths[2].exists()):
+                trade_writers[dom] = _StreamingParquetGroupWriter(
+                    paths[2],
+                    table_name="cn_stock_orderflow_trades",
+                    compression=compression,
+                )
         try:
             for ticker in sorted(available_tickers):
                 t_dir = day_dir / ticker
                 if not t_dir.is_dir():
                     continue
                 dom = _asset_domain(ticker)
-                ev_df, sn_df, st = clean_ticker_directory(
+                ev_df, tr_df, sn_df, st = clean_ticker_directory_with_trades(
                     t_dir, ticker=ticker, trade_date=trade_date
                 )
-                event_writers[dom].write_frame(ev_df)
-                snap_writers[dom].write_frame(sn_df)
+                if dom in event_writers:
+                    event_writers[dom].write_frame(ev_df)
+                if dom in snap_writers:
+                    snap_writers[dom].write_frame(sn_df)
+                if dom in trade_writers:
+                    trade_writers[dom].write_frame(tr_df)
                 stats_list.append(st)
         except Exception:
-            for writer in (*event_writers.values(), *snap_writers.values()):
+            for writer in (
+                *event_writers.values(),
+                *snap_writers.values(),
+                *trade_writers.values(),
+            ):
                 writer.abort()
             raise
 
         elapsed = time.perf_counter() - t0
         for dom in domains_needed:
-            ev_path, sn_path = target_paths[dom]
-            n_ev = event_writers[dom].finalize()
-            n_sn = snap_writers[dom].finalize()
+            paths = target_paths[dom]
+            ev_path, sn_path = paths[0], paths[1]
+            n_ev = event_writers[dom].finalize() if dom in event_writers else -1
+            n_sn = snap_writers[dom].finalize() if dom in snap_writers else -1
+            n_tr = (
+                trade_writers[dom].finalize(write_empty_trades=True)
+                if dom in trade_writers
+                else -1
+            )
             ev_mb = ev_path.stat().st_size / (1024 * 1024) if ev_path.exists() else 0
             sn_mb = sn_path.stat().st_size / (1024 * 1024) if sn_path.exists() else 0
+            tr_info = f", trades={n_tr:,} -> {paths[2]}" if dom == "stock" else ""
             print(
                 f"[{iso_date}][{dom}] 完成 ({elapsed:.1f}s): "
                 f"events={n_ev:,} ({ev_mb:.2f} MB) -> {ev_path}, "
-                f"snapshots={n_sn:,} ({sn_mb:.2f} MB) -> {sn_path}",
+                f"snapshots={n_sn:,} ({sn_mb:.2f} MB) -> {sn_path}{tr_info}",
                 flush=True,
             )
 

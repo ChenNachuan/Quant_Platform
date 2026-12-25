@@ -147,6 +147,7 @@ class CleaningStats:
     raw_trades: int = 0
     raw_snapshots: int = 0
     output_events: int = 0
+    output_trades: int = 0
     output_snapshots: int = 0
     converted_best_price_orders: int = 0
     dropped_best_price_empty: int = 0
@@ -842,7 +843,50 @@ def clean_ticker_frames_with_trades(
         trade_date=trade_date,
         market=market,
     )
+    stats.output_trades = len(trades_df)
     return events_df, trades_df, snap_df, stats
+
+
+def clean_ticker_directory_with_trades(
+    ticker_dir: str | Path,
+    *,
+    ticker: str,
+    trade_date: date,
+    encoding: str = "gb18030",
+    require_trades_file: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, CleaningStats]:
+    """读取单只标的目录并清洗返回 ``(events_df, trades_df, snapshots_df, stats)``。"""
+    base = Path(ticker_dir)
+    orders_path = base / "逐笔委托.csv"
+    trades_path = base / "逐笔成交.csv"
+    snaps_path = base / "行情.csv"
+
+    if require_trades_file and not trades_path.exists():
+        raise FileNotFoundError(f"Missing raw trades CSV: {trades_path}")
+
+    orders_raw = (
+        _read_l2_csv(orders_path, encoding=encoding)
+        if orders_path.exists()
+        else pd.DataFrame()
+    )
+    trades_raw = (
+        _read_l2_csv(trades_path, encoding=encoding)
+        if trades_path.exists()
+        else pd.DataFrame()
+    )
+    snaps_raw = (
+        _read_l2_csv(snaps_path, encoding=encoding)
+        if snaps_path.exists()
+        else pd.DataFrame()
+    )
+
+    return clean_ticker_frames_with_trades(
+        orders_raw,
+        trades_raw,
+        snaps_raw,
+        ticker=ticker,
+        trade_date=trade_date,
+    )
 
 
 def clean_ticker_directory(
