@@ -73,6 +73,11 @@ def _sample_issue() -> DQCIssue:
         rule_name="R_COMPLETENESS",
         description="missing rows",
         suggested_action="refetch",
+        action_params={
+            "asset_type": "cn_stock_bars_daily",
+            "trade_date": "2025-01-02",
+            "retry_source": "qdc",
+        },
         status="open",
     )
 
@@ -121,6 +126,9 @@ def test_w05_platform_recheck_does_not_write_issue_updates_and_matches_harness(
     hc.append_issue_update(tmp_path, upd)
     loaded = load_issues(data_root=tmp_path, merge_updates=True)
     assert loaded[0].status == "auto_resolved"
+    eff_issues, eff_warnings = hc.load_effective_issues(tmp_path)
+    assert eff_warnings == [], f"unexpected Harness warnings: {eff_warnings}"
+    assert eff_issues[0].status == "auto_resolved"
 
 
 def test_w05_unapproved_exemption_stays_open() -> None:
