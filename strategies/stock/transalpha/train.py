@@ -1005,6 +1005,8 @@ def main(argv: list[str] | None = None) -> None:
             split_tag=args.split_tag,
         )
         run_id = new_run_id(manifest, args.experiment_id, str(config.mode))
+        if guard is not None and eff_holdout_id is not None:
+            guard.attach_run_ids(eff_holdout_id, run_id=run_id, run_ids=[run_id])
         path = save_experiment_run(
             args.store_dir,
             run_id,
@@ -1016,7 +1018,12 @@ def main(argv: list[str] | None = None) -> None:
             metrics,
         )
         if guard is not None and eff_holdout_id is not None:
-            guard.mark_status(eff_holdout_id, "completed")
+            guard.mark_status(
+                eff_holdout_id,
+                "completed",
+                run_id=run_id,
+                run_ids=[run_id],
+            )
         logger.info("TransAlpha experiment saved to %s", path)
     except Exception:
         if guard is not None and eff_holdout_id is not None:

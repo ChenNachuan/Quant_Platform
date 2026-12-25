@@ -265,7 +265,7 @@ class HoldoutGuard:
     def __init__(self, store_dir: str | Path) -> None:
         self._path = Path(store_dir) / "holdout_registry.json"
 
-    def _load(self) -> dict[str, dict[str, str]]:
+    def _load(self) -> dict[str, dict[str, Any]]:
         if not self._path.exists():
             return {}
         return json.loads(self._path.read_text(encoding="utf-8"))
@@ -277,6 +277,7 @@ class HoldoutGuard:
         start: str,
         end: str,
         run_id: str,
+        batch_id: str | None = None,
     ) -> None:
         """Record a holdout evaluation or fail if that ID or date range was already used."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -302,27 +303,61 @@ class HoldoutGuard:
                         f"{prev_id!r} ({p_start}..{p_end}, run_id={prev.get('run_id')!r}); "
                         f"single-evaluation guard."
                     )
-            registry[holdout_id] = {
+            entry: dict[str, Any] = {
                 "start": start_iso,
                 "end": end_iso,
                 "run_id": str(run_id),
+                "run_ids": [],
                 "status": "reserved",
                 "reserved_at": datetime.now(timezone.utc).isoformat(),
                 "evaluated_at": datetime.now(timezone.utc).isoformat(),
             }
+            if batch_id is not None:
+                entry["batch_id"] = str(batch_id)
+            registry[holdout_id] = entry
             self._path.write_text(
                 json.dumps(registry, indent=2, sort_keys=True),
                 encoding="utf-8",
             )
 
-    def get_record(self, holdout_id: str) -> dict[str, str] | None:
+    def get_record(self, holdout_id: str) -> dict[str, Any] | None:
         """Return the stored registry record for ``holdout_id``, if any."""
         return self._load().get(holdout_id)
+
+    def attach_run_ids(
+        self,
+        holdout_id: str,
+        *,
+        run_id: str | None = None,
+        batch_id: str | None = None,
+        run_ids: list[str] | None = None,
+    ) -> None:
+        """Persist real batch_id/run_id/run_ids linkage onto an existing holdout entry."""
+        with FileLock(self._path):
+            registry = self._load()
+            if holdout_id not in registry:
+                raise KeyError(f"Unknown holdout_id: {holdout_id!r}")
+            entry = registry[holdout_id]
+            if run_id is not None:
+                entry["run_id"] = str(run_id)
+            if batch_id is not None:
+                entry["batch_id"] = str(batch_id)
+            if run_ids is not None:
+                entry["run_ids"] = [str(r) for r in run_ids]
+            entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._path.write_text(
+                json.dumps(registry, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
 
     def mark_status(
         self,
         holdout_id: str,
         status: Literal["reserved", "accessed", "completed", "interrupted"],
+        *,
+        run_id: str | None = None,
+        batch_id: str | None = None,
+        run_ids: list[str] | None = None,
     ) -> None:
         """Transition an existing holdout reservation status under file lock."""
         if status not in ("reserved", "accessed", "completed", "interrupted"):
@@ -331,8 +366,15 @@ class HoldoutGuard:
             registry = self._load()
             if holdout_id not in registry:
                 raise KeyError(f"Unknown holdout_id: {holdout_id!r}")
-            registry[holdout_id]["status"] = status
-            registry[holdout_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
+            entry = registry[holdout_id]
+            entry["status"] = status
+            if run_id is not None:
+                entry["run_id"] = str(run_id)
+            if batch_id is not None:
+                entry["batch_id"] = str(batch_id)
+            if run_ids is not None:
+                entry["run_ids"] = [str(r) for r in run_ids]
+            entry["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._path.write_text(
                 json.dumps(registry, indent=2, sort_keys=True),
                 encoding="utf-8",
@@ -428,6 +470,9 @@ def run_model_family_comparison(
     """Run an executable model x feature-family matrix with paired-date comparison."""
     guard: HoldoutGuard | None = None
     eff_holdout_id: str | None = None
+    batch_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    batch_id = f"cmp_{batch_ts}_{uuid.uuid4().hex[:8]}"
+    run_ids: list[str] = []
     if split_tag == "holdout":
         eff_end = test_end or str(pd.to_datetime(bars["date"]).max().date())
         eff_holdout_id = holdout_id or f"holdout_{test_start}_{eff_end}"
@@ -436,51 +481,51 @@ def run_model_family_comparison(
             eff_holdout_id,
             start=test_start,
             end=eff_end,
-            run_id=f"comparison_{eff_holdout_id}",
+            run_id=batch_id,
+            batch_id=batch_id,
         )
-        guard.mark_status(eff_holdout_id, "accessed")
-
-    from execution.broker import SimBroker
-    from research.backtest_metrics import (
-        compare_paired_dates,
-        compute_portfolio_diagnostics,
-        compute_quantile_buckets,
-        evaluate_buffered_portfolio,
-        evaluate_prediction_coverage,
-        evaluate_stratified_ic,
-    )
-    from research.cross_sectional_backtest import CrossSectionalBacktest
-    from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
-    from strategies.stock.transalpha.train import (
-        train_lightgbm_baseline,
-        train_transalpha,
-    )
-
-    eff_test_end = test_end or str(pd.to_datetime(bars["date"]).max().date())
-    start_ts = pd.Timestamp(test_start)
-    end_ts = pd.Timestamp(eff_test_end)
-    work_panel = panel.copy()
-    work_panel["date"] = pd.to_datetime(work_panel["date"])
-    # Restrict evaluation panel to <= test_end (preserving historical training/lookback window)
-    work_panel = work_panel.loc[work_panel["date"] <= end_ts].copy()
-    targets = work_panel.loc[
-        (work_panel["date"] >= start_ts) & (work_panel["date"] <= end_ts),
-        ["date", "ticker", "target"],
-    ].copy()
-    test_bars = bars.copy()
-    test_bars["date"] = pd.to_datetime(test_bars["date"])
-    test_bars = test_bars.loc[
-        (test_bars["date"] >= start_ts) & (test_bars["date"] <= end_ts)
-    ].copy()
-    bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
-
-    from execution.fee_model import FeeModel
-
-    fee_model = FeeModel()
-    runs_out: list[dict[str, Any]] = []
-    nav_by_key: dict[tuple[str, str], pd.Series] = {}
+        guard.mark_status(eff_holdout_id, "accessed", batch_id=batch_id)
 
     try:
+        from execution.broker import SimBroker
+        from execution.fee_model import FeeModel
+        from research.backtest_metrics import (
+            compare_paired_dates,
+            compute_portfolio_diagnostics,
+            compute_quantile_buckets,
+            evaluate_buffered_portfolio,
+            evaluate_prediction_coverage,
+            evaluate_stratified_ic,
+        )
+        from research.cross_sectional_backtest import CrossSectionalBacktest
+        from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
+        from strategies.stock.transalpha.train import (
+            train_lightgbm_baseline,
+            train_transalpha,
+        )
+
+        eff_test_end = test_end or str(pd.to_datetime(bars["date"]).max().date())
+        start_ts = pd.Timestamp(test_start)
+        end_ts = pd.Timestamp(eff_test_end)
+        work_panel = panel.copy()
+        work_panel["date"] = pd.to_datetime(work_panel["date"])
+        # Restrict evaluation panel to <= test_end (preserving historical training/lookback window)
+        work_panel = work_panel.loc[work_panel["date"] <= end_ts].copy()
+        targets = work_panel.loc[
+            (work_panel["date"] >= start_ts) & (work_panel["date"] <= end_ts),
+            ["date", "ticker", "target"],
+        ].copy()
+        test_bars = bars.copy()
+        test_bars["date"] = pd.to_datetime(test_bars["date"])
+        test_bars = test_bars.loc[
+            (test_bars["date"] >= start_ts) & (test_bars["date"] <= end_ts)
+        ].copy()
+        bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
+
+        fee_model = FeeModel()
+        runs_out: list[dict[str, Any]] = []
+        nav_by_key: dict[tuple[str, str], pd.Series] = {}
+
         for model_name in models:
             for family_name, fam_cols in families.items():
                 if model_name == "linear":
@@ -602,6 +647,7 @@ def run_model_family_comparison(
                     "random_state": random_state,
                     "test_start": test_start,
                     "test_end": eff_test_end,
+                    "batch_id": batch_id,
                 }
                 manifest = freeze_manifest(
                     commit=resolve_git_commit(),
@@ -635,6 +681,11 @@ def run_model_family_comparison(
                     nav_series,
                     diagnostics,
                 )
+                run_ids.append(run_id)
+                if guard is not None and eff_holdout_id is not None:
+                    guard.attach_run_ids(
+                        eff_holdout_id, batch_id=batch_id, run_ids=run_ids
+                    )
                 runs_out.append(
                     {
                         "run_id": run_id,
@@ -644,43 +695,56 @@ def run_model_family_comparison(
                         "diagnostics": diagnostics,
                     }
                 )
+
+        paired_comparisons: list[dict[str, Any]] = []
+        baseline_key = next(iter(nav_by_key))
+        base_ret = nav_by_key[baseline_key].pct_change().dropna()
+        for key, nav_s in nav_by_key.items():
+            if key == baseline_key:
+                continue
+            cand_ret = nav_s.pct_change().dropna()
+            paired_comparisons.append(
+                {
+                    "baseline": baseline_key,
+                    "candidate": key,
+                    "comparison": compare_paired_dates(
+                        cand_ret,
+                        base_ret,
+                        block_bootstrap=True,
+                        block_size=5,
+                        n_boot=200,
+                    ),
+                }
+            )
+        report = {
+            "batch_id": batch_id,
+            "run_ids": list(run_ids),
+            "runs": runs_out,
+            "paired_comparisons": paired_comparisons,
+            "test_start": test_start,
+            "test_end": eff_test_end,
+        }
+        report_path = Path(store_dir) / f"comparison_report_{batch_id}.json"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            json.dumps(report, indent=2, sort_keys=True, default=str),
+            encoding="utf-8",
+        )
+        report["report_path"] = str(report_path)
+        if guard is not None and eff_holdout_id is not None:
+            guard.mark_status(
+                eff_holdout_id,
+                "completed",
+                batch_id=batch_id,
+                run_ids=run_ids,
+            )
+        return report
     except Exception:
         if guard is not None and eff_holdout_id is not None:
-            guard.mark_status(eff_holdout_id, "interrupted")
+            guard.mark_status(
+                eff_holdout_id,
+                "interrupted",
+                batch_id=batch_id,
+                run_ids=run_ids,
+            )
         raise
-
-    paired_comparisons: list[dict[str, Any]] = []
-    baseline_key = next(iter(nav_by_key))
-    base_ret = nav_by_key[baseline_key].pct_change().dropna()
-    for key, nav_s in nav_by_key.items():
-        if key == baseline_key:
-            continue
-        cand_ret = nav_s.pct_change().dropna()
-        paired_comparisons.append(
-            {
-                "baseline": baseline_key,
-                "candidate": key,
-                "comparison": compare_paired_dates(
-                    cand_ret, base_ret, block_bootstrap=True, block_size=5, n_boot=200
-                ),
-            }
-        )
-    report = {
-        "runs": runs_out,
-        "paired_comparisons": paired_comparisons,
-        "test_start": test_start,
-        "test_end": eff_test_end,
-    }
-    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    report_path = (
-        Path(store_dir) / f"comparison_report_{ts_tag}_{uuid.uuid4().hex[:8]}.json"
-    )
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(
-        json.dumps(report, indent=2, sort_keys=True, default=str),
-        encoding="utf-8",
-    )
-    report["report_path"] = str(report_path)
-    if guard is not None and eff_holdout_id is not None:
-        guard.mark_status(eff_holdout_id, "completed")
-    return report
