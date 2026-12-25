@@ -163,6 +163,7 @@ def test_p07_ablate_families_separates_selection_and_records_multifreq(
         peak_rss_mb=512.0,
         elapsed_sec=1.25,
         oos_ic_delta=0.008,
+        fold_ic_deltas=[0.006, 0.009, 0.009],
     )
     assert tel["coverage"] == pytest.approx(0.98)
     assert tel["admit_multifreq"] is True

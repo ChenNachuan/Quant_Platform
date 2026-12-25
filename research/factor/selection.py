@@ -106,8 +106,13 @@ def run_fit_only_factor_admission(
     target_col: str = "target",
     min_coverage: float = 0.5,
     min_rank_ic: float = 0.01,
+    require_maturity_metadata: bool = True,
 ) -> dict[str, Any]:
     """Run fit-only family ablation strictly up to ``fit_end`` (never touching holdout)."""
+    if require_maturity_metadata and "label_available_at" not in panel.columns:
+        raise ValueError(
+            "run_fit_only_factor_admission requires 'label_available_at' maturity metadata"
+        )
     work = panel.copy()
     work[date_col] = pd.to_datetime(work[date_col])
     cutoff = pd.Timestamp(fit_end)
@@ -155,22 +160,32 @@ def record_multifreq_telemetry(
         reasons.append(f"low_coverage:{coverage:.4f}<{min_coverage:.4f}")
     if eff_samples < min_effective_samples:
         reasons.append(f"low_effective_samples:{eff_samples}<{min_effective_samples}")
-    if float(oos_ic_delta) < min_oos_ic_delta:
-        reasons.append(f"low_oos_ic_delta:{oos_ic_delta:.6f}<{min_oos_ic_delta:.6f}")
-    if fold_ic_deltas is not None:
-        if len(fold_ic_deltas) == 0:
-            reasons.append("empty_fold_ic_deltas")
+    delta_val = float(oos_ic_delta)
+    if not np.isfinite(delta_val):
+        reasons.append("non_finite_oos_ic_delta")
+    elif delta_val < min_oos_ic_delta:
+        reasons.append(f"low_oos_ic_delta:{delta_val:.6f}<{min_oos_ic_delta:.6f}")
+    if fold_ic_deltas is None:
+        reasons.append("missing_fold_ic_deltas")
+    elif len(fold_ic_deltas) == 0:
+        reasons.append("empty_fold_ic_deltas")
+    else:
+        fold_arr = np.asarray(fold_ic_deltas, dtype=np.float64)
+        if not np.all(np.isfinite(fold_arr)):
+            reasons.append("non_finite_fold_ic_deltas")
         else:
-            pos_ratio = sum(1 for d in fold_ic_deltas if float(d) > 0.0) / len(
-                fold_ic_deltas
-            )
+            pos_ratio = float(np.mean(fold_arr > 0.0))
             if pos_ratio < min_positive_fold_ratio:
                 reasons.append(
                     f"unstable_folds:{pos_ratio:.2f}<{min_positive_fold_ratio:.2f}"
                 )
-    if max_peak_rss_mb is not None and float(peak_rss_mb) > max_peak_rss_mb:
+    if not np.isfinite(float(peak_rss_mb)):
+        reasons.append("non_finite_peak_rss_mb")
+    elif max_peak_rss_mb is not None and float(peak_rss_mb) > max_peak_rss_mb:
         reasons.append(f"memory_exceeded:{peak_rss_mb:.1f}>{max_peak_rss_mb:.1f}")
-    if max_elapsed_sec is not None and float(elapsed_sec) > max_elapsed_sec:
+    if not np.isfinite(float(elapsed_sec)):
+        reasons.append("non_finite_elapsed_sec")
+    elif max_elapsed_sec is not None and float(elapsed_sec) > max_elapsed_sec:
         reasons.append(f"elapsed_exceeded:{elapsed_sec:.2f}>{max_elapsed_sec:.2f}")
 
     return {
