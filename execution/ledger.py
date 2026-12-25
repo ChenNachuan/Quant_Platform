@@ -265,6 +265,33 @@ class CorporateAction:
     split_ratio: float = 1.0
 
 
+def resolve_effective_corporate_actions(
+    actions: list[CorporateAction] | tuple[CorporateAction, ...] | None,
+) -> list[CorporateAction]:
+    """Validate and deduplicate corporate actions by ``action_id``.
+
+    Same ``action_id`` with identical payload is idempotently deduplicated;
+    same ``action_id`` with conflicting payload fails fast with ``ValueError``;
+    distinct ``action_id`` values are preserved in order.
+    """
+    if not actions:
+        return []
+    seen: dict[str, CorporateAction] = {}
+    for ca in actions:
+        if ca.split_ratio <= 0:
+            raise ValueError(f"split_ratio must be positive for {ca.action_id!r}")
+        existing = seen.get(ca.action_id)
+        if existing is not None:
+            if existing != ca:
+                raise ValueError(
+                    f"Conflicting CorporateAction for action_id={ca.action_id!r}: "
+                    f"{existing} vs {ca}"
+                )
+            continue
+        seen[ca.action_id] = ca
+    return list(seen.values())
+
+
 class SimAccount:
     """模拟账户账本：独立追踪净值（NAV）与持仓。
 
@@ -284,6 +311,7 @@ class SimAccount:
         self._ca_recorded_qty: dict[str, int] = {}
         self._ca_pending_receivables: dict[str, float] = {}
         self._ca_applied: set[tuple[str, str]] = set()
+        self._ca_seen_actions: dict[str, CorporateAction] = {}
         self._day_prev_nav: float = cash
         self._day_prev_positions: dict[str, tuple[int, float]] = {}
         self._day_trades: list[tuple[str, Direction, float, int, float]] = []
@@ -370,12 +398,22 @@ class SimAccount:
                 f"!= expected_pnl={expected_pnl:.6f}"
             )
 
+    def _register_corporate_action(self, action: CorporateAction) -> None:
+        if action.split_ratio <= 0:
+            raise ValueError("split_ratio must be positive")
+        existing = self._ca_seen_actions.get(action.action_id)
+        if existing is not None and existing != action:
+            raise ValueError(
+                f"Conflicting CorporateAction for action_id={action.action_id!r}: "
+                f"{existing} vs {action}"
+            )
+        self._ca_seen_actions[action.action_id] = action
+
     def apply_pre_open_corporate_action(
         self, action: CorporateAction, *, day: date
     ) -> float:
         """Apply pre-open ex-date (split/dividend) and payout phases idempotently."""
-        if action.split_ratio <= 0:
-            raise ValueError("split_ratio must be positive")
+        self._register_corporate_action(action)
         equity_delta = 0.0
 
         if day == action.ex_date:
@@ -429,6 +467,7 @@ class SimAccount:
         self, action: CorporateAction, *, day: date
     ) -> None:
         """Capture record-date eligible position at market close idempotently."""
+        self._register_corporate_action(action)
         if day == action.record_date:
             key = (action.action_id, "record")
             if key not in self._ca_applied:

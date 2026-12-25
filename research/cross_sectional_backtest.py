@@ -74,7 +74,10 @@ class CrossSectionalBacktest:
         day: date,
     ) -> list[dict]:
         """Synchronize target-weight pending orders for pre-open ex-date CAs."""
-        ex_actions = [ca for ca in actions if getattr(ca, "ex_date", None) == day]
+        from execution.ledger import resolve_effective_corporate_actions
+
+        effective = resolve_effective_corporate_actions(actions)
+        ex_actions = [ca for ca in effective if getattr(ca, "ex_date", None) == day]
         if not ex_actions:
             return pending_orders
         adjusted: list[dict] = []
@@ -126,9 +129,11 @@ class CrossSectionalBacktest:
         defer_fills: bool = False,
     ) -> list[dict]:
         """按每个交易日推进估值与公司行动，调仓频率独立于估值频率。"""
+        from execution.ledger import resolve_effective_corporate_actions
+
         freq = strategy.rebalance_freq
         rebalance_set = set(_select_rebalance_dates(dates, freq))
-        actions = corporate_actions or []
+        actions = resolve_effective_corporate_actions(corporate_actions)
 
         results: list[dict] = []
         nav_by_date: dict[date, float] = {}
@@ -141,15 +146,22 @@ class CrossSectionalBacktest:
             if ledger is not None and hasattr(ledger, "begin_trading_day"):
                 ledger.begin_trading_day()
 
+            applied_ex_actions: list = []
             if ledger is not None and hasattr(
                 ledger, "apply_pre_open_corporate_action"
             ):
                 for ca in actions:
                     ledger.apply_pre_open_corporate_action(ca, day=day)
+                    if getattr(ca, "ex_date", None) == day:
+                        applied_ex_actions.append(ca)
+            else:
+                applied_ex_actions = [
+                    ca for ca in actions if getattr(ca, "ex_date", None) == day
+                ]
 
             if defer_fills and pending_orders:
                 synced_orders = self._adjust_pending_orders_for_corporate_actions(
-                    pending_orders, actions, day=day
+                    pending_orders, applied_ex_actions, day=day
                 )
                 results.append(
                     self._submit_deferred(
