@@ -219,21 +219,83 @@ def save_issues(
     return target
 
 
+_TERMINAL_STATUSES = frozenset(
+    {"resolved", "auto_resolved", "manually_resolved", "wontfix", "exempted", "closed"}
+)
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_utc_ts(val: Any) -> datetime | None:
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            from datetime import timezone
+
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (TypeError, ValueError):
+        return None
+
+
+def _update_is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool | None:
+    """Compare updates by revision -> seq -> updated_at (Harness-compatible)."""
+    for field_name in ("revision", "seq"):
+        a = _opt_int(candidate.get(field_name))
+        b = _opt_int(current.get(field_name))
+        if a is not None and b is not None:
+            if a != b:
+                return a > b
+            continue
+        if a is not None and b is None:
+            return True
+        if a is None and b is not None:
+            return False
+
+    ts_a = _parse_utc_ts(candidate.get("updated_at"))
+    ts_b = _parse_utc_ts(current.get("updated_at"))
+    if ts_a is not None and ts_b is not None:
+        if ts_a != ts_b:
+            return ts_a > ts_b
+        return False
+    return None
+
+
 def _apply_updates_by_revision(
     by_id: dict[str, dict[str, Any]],
     updates: Sequence[dict[str, Any]],
 ) -> None:
-    max_rev: dict[str, int] = {}
-    for idx, upd in enumerate(updates):
+    latest_upd: dict[str, dict[str, Any]] = {}
+    for upd in updates:
         if not isinstance(upd, dict) or "issue_id" not in upd:
             continue
         iid = str(upd["issue_id"])
         if iid not in by_id:
             continue
-        rev = int(upd["revision"]) if "revision" in upd else idx
-        if iid in max_rev and rev < max_rev[iid]:
-            continue
-        max_rev[iid] = rev
+        prev = latest_upd.get(iid)
+        cur_status = str((prev or by_id[iid]).get("status", "open"))
+        cand_status = str(upd.get("status", cur_status))
+        if prev is not None:
+            newer = _update_is_newer(upd, prev)
+            if newer is False:
+                continue
+            if cur_status in _TERMINAL_STATUSES and cand_status == "open":
+                if not bool(upd.get("reopen", False)) or newer is not True:
+                    continue
+        elif cur_status in _TERMINAL_STATUSES and cand_status == "open":
+            if not bool(upd.get("reopen", False)):
+                continue
+
+        latest_upd[iid] = upd
         for key in (
             "status",
             "resolved_at",
