@@ -154,6 +154,10 @@ def record_multifreq_telemetry(
     max_elapsed_sec: float | None = None,
 ) -> dict[str, Any]:
     """Record snapshot-to-minute coverage, memory, runtime, and multi-gate admission."""
+    if int(min_folds) < 2:
+        raise ValueError(
+            f"min_folds must be >= 2 to enforce multi-fold stability gate, got {min_folds}"
+        )
     coverage = float(actual_rows / expected_rows) if expected_rows > 0 else 0.0
     eff_samples = int(actual_rows if effective_samples is None else effective_samples)
     reasons: list[str] = []
@@ -206,6 +210,40 @@ def record_multifreq_telemetry(
     }
 
 
+def _merge_pit_as_of(
+    panel: pd.DataFrame,
+    disclosures: pd.DataFrame,
+    pit_value_cols: list[str],
+    *,
+    date_col: str = "date",
+    ticker_col: str = "ticker",
+    decision_time_col: str = "decision_time",
+) -> pd.DataFrame:
+    """Attach PIT disclosures strictly as-of each row's own decision_time (or date)."""
+    from research.factor.pit import select_pit_vintage
+
+    work = panel.copy()
+    for col in pit_value_cols:
+        work[col] = np.nan
+
+    asof_col = decision_time_col if decision_time_col in work.columns else date_col
+    asof_series = pd.to_datetime(work[asof_col])
+    for dt_val in sorted(asof_series.dropna().unique()):
+        vintage = select_pit_vintage(disclosures, pd.Timestamp(dt_val))
+        if vintage.empty:
+            continue
+        latest_pit = vintage.sort_values(
+            [ticker_col, "report_period"], kind="mergesort"
+        ).drop_duplicates(subset=[ticker_col], keep="last")
+        mask = asof_series == dt_val
+        row_tickers = work.loc[mask, ticker_col]
+        for col in pit_value_cols:
+            if col in latest_pit.columns:
+                mapping = latest_pit.set_index(ticker_col)[col]
+                work.loc[mask, col] = row_tickers.map(mapping)
+    return work
+
+
 def run_end_to_end_family_ablation(
     panel: pd.DataFrame,
     candidates_by_family: dict[str, list[str]],
@@ -218,9 +256,8 @@ def run_end_to_end_family_ablation(
     min_coverage: float = 0.5,
     min_rank_ic: float = 0.01,
 ) -> dict[str, Any]:
-    """Run per-fold PIT join, fit-only admission, and same-model family ablation."""
+    """Run per-fold PIT as-of join, fit-only admission, and same-model family ablation."""
     from research.backtest_metrics import evaluate_stratified_ic
-    from research.factor.pit import select_pit_vintage
     from research.ml.experiment import train_linear_baseline
 
     fold_selections: list[dict[str, Any]] = []
@@ -236,15 +273,10 @@ def run_end_to_end_family_ablation(
 
         work = panel.copy()
         work["date"] = pd.to_datetime(work["date"])
+        # Clip strictly to <= eval_end BEFORE any PIT join, feature admission, or model prediction.
+        work = work.loc[work["date"] <= pd.Timestamp(eval_end)].copy()
         if disclosures is not None and pit_value_cols:
-            vintage = select_pit_vintage(disclosures, fit_end)
-            if not vintage.empty:
-                latest_pit = vintage.sort_values(
-                    ["ticker", "report_period"]
-                ).drop_duplicates(subset=["ticker"], keep="last")[
-                    ["ticker", *pit_value_cols]
-                ]
-                work = work.merge(latest_pit, on="ticker", how="left")
+            work = _merge_pit_as_of(work, disclosures, pit_value_cols)
 
         sel = run_fit_only_factor_admission(
             work,
@@ -264,13 +296,35 @@ def run_end_to_end_family_ablation(
             & (work["date"] <= pd.Timestamp(eval_end)),
             ["date", "ticker", "target"],
         ].copy()
+        selected_set = set(sel["selected_features"])
+        base_selected = [c for c in all_families[base_name] if c in selected_set]
+
         fold_scores: dict[str, dict[str, float]] = {}
+        family_status: dict[str, dict[str, Any]] = {}
         for fam_name, fam_cols in all_families.items():
-            use_cols = (
-                list(fam_cols)
-                if fam_name == base_name
-                else list(dict.fromkeys([*all_families[base_name], *fam_cols]))
-            )
+            fam_selected = [c for c in fam_cols if c in selected_set]
+            if fam_name == base_name:
+                use_cols = list(base_selected)
+                no_admitted_new = len(fam_selected) == 0
+            else:
+                use_cols = list(dict.fromkeys([*base_selected, *fam_selected]))
+                no_admitted_new = len(fam_selected) == 0
+
+            if not use_cols:
+                fold_scores[fam_name] = {}
+                family_status[fam_name] = {
+                    "status": "no_admitted_features",
+                    "no_admitted_new_features": True,
+                    "used_features": [],
+                    "admitted_family_features": [],
+                }
+                continue
+
+            if no_admitted_new:
+                status = "no_admitted_new_features"
+            else:
+                status = "ok"
+
             preds = train_linear_baseline(
                 work,
                 use_cols,
@@ -280,7 +334,19 @@ def run_end_to_end_family_ablation(
             preds["date"] = pd.to_datetime(preds["date"])
             preds = preds.loc[preds["date"] <= pd.Timestamp(eval_end)].copy()
             fold_scores[fam_name] = evaluate_stratified_ic(preds, eval_targets)
-        comparisons.append({"fold_id": fold_id, "family_ic": fold_scores})
+            family_status[fam_name] = {
+                "status": status,
+                "no_admitted_new_features": no_admitted_new,
+                "used_features": list(use_cols),
+                "admitted_family_features": list(fam_selected),
+            }
+        comparisons.append(
+            {
+                "fold_id": fold_id,
+                "family_ic": fold_scores,
+                "family_status": family_status,
+            }
+        )
 
     return {
         "experiment_id": experiment_id,
