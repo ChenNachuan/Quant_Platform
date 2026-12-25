@@ -591,9 +591,6 @@ def run_walk_forward_transalpha(
             return hashlib.sha256(hashed.tobytes()).hexdigest()
 
         fit_rows = fold_panel.loc[fold_panel["date"] <= fold.val_end]
-        pred_rows = fold_panel.loc[
-            fold_panel["date"].between(fold.test_start, fold.test_end)
-        ]
         fit_fp = _frame_digest(
             fit_rows,
             [
@@ -604,10 +601,12 @@ def run_walk_forward_transalpha(
                 "label_end_time",
             ],
         )
-        # Strictly exclude target / future label columns from prediction feature fingerprint
-        pred_fp = _frame_digest(pred_rows, [*_KEYS, *selected_cols])
+        # Hash all features across the entire fold_panel (including purge-gap history
+        # entering the seq_len window), while strictly excluding target/future labels.
+        pred_fp = _frame_digest(fold_panel, [*_KEYS, *selected_cols])
 
         fold_meta_payload = {
+            "model_version": "transalpha_wf_v2",
             "fold_id": fold.fold_id,
             "window_mode": window_mode,
             "train_start": str(fold.train_start.date()),
