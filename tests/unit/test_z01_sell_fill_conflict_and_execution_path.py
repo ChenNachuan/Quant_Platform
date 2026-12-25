@@ -214,12 +214,14 @@ def test_z01_fill_exceeding_submitted_order_qty_raises() -> None:
 
 
 def test_z01_already_settled_with_submission_snapshot_not_falsely_rejected() -> None:
-    # After selling 1000 shares, current holdings=0, cash=9990.
-    # Passing submission_sellable={"A": 1000} validates historical fill cleanly
+    # After selling 1000 shares, current holdings={}, cash=500.
+    # Passing submission_sellable={"A": 1000} and real order_id validates historical fill cleanly
     # and already_settled=True does NOT double-count proceeds.
-    account = SimpleNamespace(cash=500.0, holdings={"A": 1000}, locked_holdings={})
+    account = SimpleNamespace(cash=500.0, holdings={}, locked_holdings={})
     orders = [
         {
+            "order_id": "s_hist_1",
+            "fill_id": "f_hist_1",
             "ticker": "A",
             "side": "SELL",
             "shares": 1000,
@@ -240,7 +242,7 @@ def test_z01_already_settled_with_submission_snapshot_not_falsely_rejected() -> 
     out = round_to_lots_and_recheck_cash(
         orders,
         account,
-        nav=10_500.0,
+        nav=500.0,
         bars=_bars(),
         asof="2024-01-02",
         fee_model=FeeModel(),

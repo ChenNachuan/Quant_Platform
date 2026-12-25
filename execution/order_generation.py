@@ -178,10 +178,77 @@ def round_to_lots_and_recheck_cash(
     approved_buy_shares: dict[str, int] = {}
     reserved_sell_by_order: dict[str, int] = {}
     cum_filled_by_order: dict[str, float] = {}
-    seen_fill_keys: set[tuple] = set()
+
+    # Pre-pass: normalize & merge duplicate SELL fill reports BEFORE reserving or budgeting.
+    # Same fill identity merges already_settled monotonically (True wins regardless of order)
+    # and raises ValueError on conflicting qty/price/fee/ticker/submitted shares.
+    normalized_orders: list[dict] = []
+    merged_sell_idx: dict[tuple, int] = {}
+    _STATUS_RANK = {"": 0, "PENDING": 1, "PARTIAL": 2, "PARTIAL_FILLED": 2, "FILLED": 3}
+    for raw in orders:
+        o = dict(raw)
+        if o.get("side") == "SELL":
+            status_u = str(o.get("status", "")).upper()
+            order_id = o.get("order_id")
+            oid = str(order_id) if order_id is not None else None
+            ticker_s = str(o.get("ticker", ""))
+            fill_uid = o.get("fill_id", o.get("exec_id"))
+            if fill_uid is not None:
+                dedup_key: tuple | None = ("id", oid or ticker_s, str(fill_uid))
+            elif oid is not None and o.get("cumulative_filled_shares") is not None:
+                dedup_key = (
+                    "cum",
+                    oid,
+                    o.get("filled_shares"),
+                    o.get("cumulative_filled_shares"),
+                    o.get("fill_price"),
+                    o.get("fee", o.get("commission")),
+                )
+            else:
+                dedup_key = None
+
+            if dedup_key is not None and dedup_key in merged_sell_idx:
+                prev = normalized_orders[merged_sell_idx[dedup_key]]
+                for fld in (
+                    "ticker",
+                    "shares",
+                    "filled_shares",
+                    "fill_price",
+                    "cumulative_filled_shares",
+                ):
+                    pv = prev.get(fld)
+                    cv = o.get(fld)
+                    if pv is not None and cv is not None and pv != cv:
+                        raise ValueError(
+                            f"Conflicting fill report payload for key={dedup_key!r} "
+                            f"field={fld!r}: {pv!r} vs {cv!r}"
+                        )
+                prev_fee = prev.get("fee", prev.get("commission"))
+                cur_fee = o.get("fee", o.get("commission"))
+                if prev_fee is not None and cur_fee is not None and prev_fee != cur_fee:
+                    raise ValueError(
+                        f"Conflicting fill report payload for key={dedup_key!r} "
+                        f"field='fee': {prev_fee!r} vs {cur_fee!r}"
+                    )
+                prev["already_settled"] = bool(
+                    prev.get("already_settled", False)
+                ) or bool(o.get("already_settled", False))
+                prev_s = str(prev.get("status", "")).upper()
+                if _STATUS_RANK.get(status_u, 0) > _STATUS_RANK.get(prev_s, 0):
+                    prev["status"] = o.get("status")
+                if (
+                    prev.get("sellable_at_submit") is None
+                    and o.get("sellable_at_submit") is not None
+                ):
+                    prev["sellable_at_submit"] = o["sellable_at_submit"]
+                continue
+
+            if dedup_key is not None:
+                merged_sell_idx[dedup_key] = len(normalized_orders)
+        normalized_orders.append(o)
 
     checked: list[dict] = []
-    for raw in orders:
+    for raw in normalized_orders:
         o = dict(raw)
         status = str(o.get("status", "")).upper()
         if status in ("REJECTED", "CANCELLED"):
@@ -222,48 +289,50 @@ def round_to_lots_and_recheck_cash(
         if o["side"] == "SELL":
             order_id = o.get("order_id")
             oid = str(order_id) if order_id is not None else None
-            # Idempotent deduplication for replayed fill reports.
-            fill_uid = o.get("fill_id", o.get("exec_id"))
-            if fill_uid is not None:
-                dedup_key: tuple | None = ("id", oid or ticker, str(fill_uid))
-            elif oid is not None and o.get("cumulative_filled_shares") is not None:
-                dedup_key = (
-                    "cum",
-                    oid,
-                    status,
-                    o.get("filled_shares"),
-                    o.get("cumulative_filled_shares"),
-                    o.get("fill_price"),
-                    o.get("fee", o.get("commission")),
-                )
-            else:
-                dedup_key = None
-            if dedup_key is not None:
-                if dedup_key in seen_fill_keys:
-                    continue
-                seen_fill_keys.add(dedup_key)
+            raw_filled = o.get("filled_shares")
+            raw_cum = o.get("cumulative_filled_shares")
+            is_settled = bool(o.get("already_settled", False))
 
-            # Order-level sellable reservation (deducted ONCE per order_id).
+            if o.get("sellable_at_submit") is not None:
+                submit_snapshot: float | None = float(o["sellable_at_submit"])
+            elif submission_sellable is not None and ticker in submission_sellable:
+                submit_snapshot = float(submission_sellable[ticker])
+            else:
+                submit_snapshot = None
+
+            # Order-level sellable cap (separated from post-settlement holdings when snapshot exists).
             if oid is not None and oid in reserved_sell_by_order:
                 order_cap = reserved_sell_by_order[oid]
+            elif submit_snapshot is not None:
+                allowed_at_submit = (int(submit_snapshot) // lot_size) * lot_size
+                order_cap = min(rounded_shares, allowed_at_submit)
+                if oid is not None:
+                    reserved_sell_by_order[oid] = order_cap
+                # Only unsettled portions consume current sellable_remaining.
+                if not is_settled:
+                    avail_sell = sellable_remaining.get(ticker, 0)
+                    reserve_qty = (
+                        int(round(float(raw_filled)))
+                        if raw_filled is not None
+                        else order_cap
+                    )
+                    sellable_remaining[ticker] = max(
+                        0, avail_sell - min(reserve_qty, avail_sell)
+                    )
             else:
                 avail_sell = sellable_remaining.get(ticker, 0)
                 allowed_sell = (avail_sell // lot_size) * lot_size
                 order_cap = min(rounded_shares, allowed_sell)
                 if oid is not None:
                     reserved_sell_by_order[oid] = order_cap
-                sellable_remaining[ticker] = avail_sell - order_cap
+                if not is_settled:
+                    sellable_remaining[ticker] = avail_sell - order_cap
 
-            raw_filled = o.get("filled_shares")
-            raw_cum = o.get("cumulative_filled_shares")
-            if o.get("sellable_at_submit") is not None:
-                sellable_cap: float | None = float(o["sellable_at_submit"])
-            elif submission_sellable is not None and ticker in submission_sellable:
-                sellable_cap = float(submission_sellable[ticker])
-            elif not bool(o.get("already_settled", False)):
-                sellable_cap = float(order_cap)
-            else:
-                sellable_cap = None
+            sellable_cap: float | None = (
+                submit_snapshot
+                if submit_snapshot is not None
+                else (None if is_settled else float(order_cap))
+            )
 
             if raw_filled is not None:
                 reported_filled = float(raw_filled)
