@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
 
 from factor_library.stock.amqi_slow import AMQI_SLOW_FACTOR_NAMES
 from factor_library.stock.orderflow_microstructure import MICROSTRUCTURE_FACTOR_NAMES
 
 Mode = Literal["full_16f", "l2_18f", "l2_32f", "full_32f"]
+ArchitecturePreset = Literal["paper_baseline", "variant"]
 
 BASE_FEATURES: tuple[str, ...] = (
     "close_position",
@@ -36,17 +37,28 @@ class ExperimentConfig:
     """All experiment choices, including the two fixed non-overlapping splits."""
 
     mode: Mode = "full_16f"
+    architecture_preset: ArchitecturePreset = "variant"
     seq_len: int = 20
     collinearity_threshold: float = 0.85
     top_k: int = 50
     rebalance_freq: str = "daily"
     d_model: int = 64
+    bottleneck_dim: int = 64
     dropout: float = 0.1
     tau: float = 1.0
+    head_type: Literal["mlp", "rankglu"] = "rankglu"
     activation: Literal["relu", "gelu", "silu"] = "relu"
     pool_mode: Literal["last_max", "last_max_min"] = "last_max"
     use_temporal_decay: bool = False
     decay_init: float = -3.5
+    use_soft_threshold: bool = False
+    use_grouped_csd: bool = False
+    ranking_method: Literal["pairwise", "isotonic"] = "pairwise"
+    lambda_huber: float = 1.0
+    lambda_corr: float = 1.0
+    lambda_prod: float = 1.0
+    lambda_rank: float = 0.5
+    lambda_reg: float = 1e-5
     lr: float = 1e-3
     epochs: int = 20
     weight_decay: float = 1e-5
@@ -98,6 +110,59 @@ class ExperimentConfig:
             raise ValueError("collinearity_threshold must be in (0, 1]")
         if self.rebalance_freq not in ("daily", "weekly", "monthly"):
             raise ValueError("rebalance_freq must be daily, weekly, or monthly")
+        if self.architecture_preset not in ("paper_baseline", "variant"):
+            raise ValueError(
+                "architecture_preset must be 'paper_baseline' or 'variant'"
+            )
+        if self.architecture_preset == "paper_baseline":
+            non_paper = []
+            if self.head_type != "mlp":
+                non_paper.append(f"head_type={self.head_type!r}")
+            if self.activation != "relu":
+                non_paper.append(f"activation={self.activation!r}")
+            if self.pool_mode != "last_max":
+                non_paper.append(f"pool_mode={self.pool_mode!r}")
+            if self.use_temporal_decay:
+                non_paper.append("use_temporal_decay=True")
+            if self.use_soft_threshold:
+                non_paper.append("use_soft_threshold=True")
+            if self.use_grouped_csd:
+                non_paper.append("use_grouped_csd=True")
+            if self.ranking_method != "pairwise":
+                non_paper.append(f"ranking_method={self.ranking_method!r}")
+            if abs(self.tau - 1e-3) > 1e-12:
+                non_paper.append(f"tau={self.tau}")
+            if non_paper:
+                raise ValueError(
+                    "architecture_preset='paper_baseline' cannot enable variant options: "
+                    + ", ".join(non_paper)
+                )
+
+    @classmethod
+    def paper_baseline(cls, *, mode: Mode = "full_16f") -> ExperimentConfig:
+        """Return the exact paper-baseline configuration (IJCAI-26)."""
+        return cls(
+            mode=mode,
+            architecture_preset="paper_baseline",
+            tau=1e-3,
+            head_type="mlp",
+            activation="relu",
+            pool_mode="last_max",
+            use_temporal_decay=False,
+            use_soft_threshold=False,
+            use_grouped_csd=False,
+            ranking_method="pairwise",
+            lambda_rank=0.4,
+            lambda_huber=0.05,
+            lambda_corr=0.4,
+            lambda_prod=0.1,
+            lambda_reg=1e-5,
+            normalize_target=False,
+        )
+
+    def to_effective_dict(self) -> dict[str, Any]:
+        """Return the full resolved effective configuration dictionary."""
+        return asdict(self)
 
     @property
     def feature_names(self) -> tuple[str, ...]:

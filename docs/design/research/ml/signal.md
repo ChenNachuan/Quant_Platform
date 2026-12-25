@@ -79,3 +79,10 @@ experiments/{exp_id}/    # metrics.json + config + 时间戳（本地 JSON 追�
 - 特征矩阵通过 `build_feature_matrix` 统一从因子存储（`load_factor`）与量价变换（`transform_bars`）装配，再经 `features_hash` 绑定至 `model_id`。
 - `metadata.json` 必须记录可复现五要素：`random_seed`、依赖数据版本/指纹、特征列表、训练/验证日期范围与完整超参。
 - 衰减退出（`exit`）时停用该 ML 模型并自动回退等权多因子基线组合。
+
+## P06 实验复现与比较契约（`research/ml/experiment.py` & `research/backtest_metrics.py`）
+
+- **论文基线与变体显式隔离**：`ExperimentConfig.architecture_preset` 严格区分 `"paper_baseline"` 与 `"variant"`；选择 `"paper_baseline"` 时禁止启用 `rankglu`、时序衰减、软阈值、分组 CSD 或保序排序等变体模块。
+- **冻结清单与不可覆盖落盘**：`freeze_manifest(...)` 固化 `commit`、`universe_asof`、`features`、`data_version`、`folds`、`label`、`costs`、`seeds` 与 `effective_config`；`new_run_id(...)` 生成唯一运行 ID，`save_experiment_run(...)` 在目录已存在时直接报错，禁止覆盖历史结果。
+- **留出期单次评估门禁**：`HoldoutGuard` 登记已冻结的 `holdout` 区间，同一留出期仅允许正式评估一次，防止反复调参泄漏。
+- **配对日期比较与分位诊断**：`compare_paired_dates(..., block_bootstrap=True)` 仅在共同日期配对比较并显式报告覆盖率差异；`compute_quantile_buckets` 与 `compute_portfolio_diagnostics` 统一输出 Top 1%/5%/10% 收益、留存率、实际换手、毛净差及相对基准回撤。

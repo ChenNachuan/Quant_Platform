@@ -1032,3 +1032,146 @@ def evaluate_prediction_coverage(
         "evaluable_predictions": float(evaluable),
         "coverage": float(evaluable / total),
     }
+
+
+def compare_paired_dates(
+    series_a: pd.Series,
+    series_b: pd.Series,
+    *,
+    block_bootstrap: bool = True,
+    block_size: int = 20,
+    n_boot: int = 500,
+    random_state: int = 7,
+) -> dict[str, float]:
+    """Compare two daily return/IC series on paired common dates and report coverage."""
+    a = series_a.dropna()
+    b = series_b.dropna()
+    common = a.index.intersection(b.index)
+    a_only = a.index.difference(b.index)
+    b_only = b.index.difference(a.index)
+    n_common = len(common)
+    if n_common == 0:
+        return {
+            "n_common_dates": 0.0,
+            "n_a_only_dates": float(len(a_only)),
+            "n_b_only_dates": float(len(b_only)),
+            "mean_diff": float("nan"),
+            "t_stat": float("nan"),
+            "bootstrap_p_value": float("nan"),
+            "ci_low": float("nan"),
+            "ci_high": float("nan"),
+        }
+    diff = (a.loc[common].astype(float) - b.loc[common].astype(float)).to_numpy()
+    mean_diff = float(np.mean(diff))
+    std_diff = float(np.std(diff, ddof=1)) if n_common > 1 else 0.0
+    t_stat = (
+        float(mean_diff / (std_diff / np.sqrt(n_common)))
+        if std_diff > 0
+        else float("nan")
+    )
+    ci_low = float("nan")
+    ci_high = float("nan")
+    p_val = float("nan")
+    if block_bootstrap and n_common >= 2:
+        rng = np.random.default_rng(random_state)
+        bsize = max(1, min(int(block_size), n_common))
+        n_blocks = int(np.ceil(n_common / bsize))
+        boot_means = np.empty(n_boot, dtype=np.float64)
+        for i in range(n_boot):
+            starts = rng.integers(0, n_common, size=n_blocks)
+            idx = np.concatenate(
+                [(np.arange(s, s + bsize) % n_common) for s in starts]
+            )[:n_common]
+            boot_means[i] = float(np.mean(diff[idx]))
+        ci_low = float(np.percentile(boot_means, 2.5))
+        ci_high = float(np.percentile(boot_means, 97.5))
+        centered = boot_means - float(np.mean(boot_means))
+        p_val = float(np.mean(np.abs(centered) >= abs(mean_diff)))
+    return {
+        "n_common_dates": float(n_common),
+        "n_a_only_dates": float(len(a_only)),
+        "n_b_only_dates": float(len(b_only)),
+        "mean_diff": mean_diff,
+        "t_stat": t_stat,
+        "bootstrap_p_value": p_val,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+    }
+
+
+def compute_quantile_buckets(
+    scores_df: pd.DataFrame,
+    targets_df: pd.DataFrame,
+    *,
+    quantiles: tuple[float, ...] = (0.01, 0.05, 0.10),
+    score_col: str = "score",
+    target_col: str = "target",
+) -> dict[str, float]:
+    """Compute top-1%/5%/10% bucket mean returns and RankIC over paired rows."""
+    merged = scores_df[[*_KEYS, score_col]].merge(
+        targets_df[[*_KEYS, target_col]], on=_KEYS, how="inner"
+    )
+    merged[score_col] = pd.to_numeric(merged[score_col], errors="coerce")
+    merged[target_col] = pd.to_numeric(merged[target_col], errors="coerce")
+    merged = merged.dropna(subset=[score_col, target_col])
+    out: dict[str, float] = {}
+    if merged.empty:
+        for q in quantiles:
+            out[f"top_{int(round(q * 100))}pct_mean_return"] = float("nan")
+        out["rank_ic"] = float("nan")
+        return out
+    ic_vals: list[float] = []
+    bucket_rets: dict[float, list[float]] = {q: [] for q in quantiles}
+    for _, grp in merged.groupby("date"):
+        if (
+            len(grp) >= 2
+            and grp[score_col].nunique() > 1
+            and grp[target_col].nunique() > 1
+        ):
+            ic_vals.append(
+                float(grp[score_col].corr(grp[target_col], method="spearman"))
+            )
+        ordered = grp.sort_values(score_col, ascending=False)
+        for q in quantiles:
+            k = max(1, int(np.floor(len(ordered) * q)))
+            bucket_rets[q].append(float(ordered.iloc[:k][target_col].mean()))
+    for q in quantiles:
+        label = f"top_{int(round(q * 100))}pct_mean_return"
+        out[label] = float(np.mean(bucket_rets[q])) if bucket_rets[q] else float("nan")
+    out["rank_ic"] = float(np.mean(ic_vals)) if ic_vals else float("nan")
+    return out
+
+
+def compute_portfolio_diagnostics(
+    weights_history: list[dict],
+    *,
+    gross_nav: pd.Series | None = None,
+    net_nav: pd.Series | None = None,
+    benchmark_nav: pd.Series | None = None,
+) -> dict[str, float]:
+    """Compute retention, turnover, gross-vs-net gap, and relative drawdown."""
+    retentions: list[float] = []
+    prev_names: set[str] = set()
+    for step in weights_history:
+        cur_names = {t for t, w in step.get("weights", {}).items() if float(w) > 0}
+        if prev_names:
+            retentions.append(len(prev_names & cur_names) / len(prev_names))
+        prev_names = cur_names
+    out: dict[str, float] = {
+        "mean_retention": float(np.mean(retentions)) if retentions else float("nan"),
+        "mean_oneway_turnover": turnover_from_results(weights_history),
+    }
+    if gross_nav is not None and net_nav is not None:
+        g_ret = gross_nav.pct_change().dropna()
+        n_ret = net_nav.pct_change().dropna()
+        g_sum = summarize_return_series(g_ret)
+        n_sum = summarize_return_series(n_ret)
+        out["gross_minus_net_ann_return"] = float(
+            g_sum["annualized_return"] - n_sum["annualized_return"]
+        )
+    if net_nav is not None and benchmark_nav is not None:
+        common = net_nav.index.intersection(benchmark_nav.index)
+        if len(common) >= 2:
+            rel = net_nav.loc[common] / benchmark_nav.loc[common]
+            out["relative_max_drawdown"] = float((rel / rel.cummax() - 1.0).min())
+    return out
