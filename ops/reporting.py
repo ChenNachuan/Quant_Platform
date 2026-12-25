@@ -312,18 +312,56 @@ def reconcile_attribution_with_nav(
     benchmark_nav: pd.Series,
     *,
     total_fees: float = 0.0,
+    gross_pnl: float | None = None,
+    daily_records: list[dict[str, Any]] | None = None,
+    tolerance: float = 1e-6,
+    raise_on_mismatch: bool = False,
 ) -> dict[str, float]:
-    """Reconcile portfolio attribution directly against the P05 account NAV series."""
+    """Reconcile portfolio attribution falsifiably against P05 NAV, fills, fees, and CA."""
     common = nav.dropna().index.intersection(benchmark_nav.dropna().index)
     if len(common) < 2:
         raise ValueError("Need at least 2 common dates to reconcile attribution")
     p = nav.loc[common].astype(float)
     b = benchmark_nav.loc[common].astype(float)
+    actual_net_pnl = float(p.iloc[-1] - p.iloc[0])
     net_ret = float(p.iloc[-1] / p.iloc[0] - 1.0)
-    gross_ret = float((p.iloc[-1] + float(total_fees)) / p.iloc[0] - 1.0)
     bench_ret = float(b.iloc[-1] / b.iloc[0] - 1.0)
     active_ret = net_ret - bench_ret
-    reconciliation_error = abs(net_ret - (bench_ret + active_ret))
+
+    if daily_records is not None:
+        rec_by_date = {r["date"]: r for r in daily_records}
+        indep_total = 0.0
+        total_rec_fees = 0.0
+        max_daily_err = 0.0
+        for idx in range(1, len(p)):
+            d = p.index[idx]
+            day_nav_diff = float(p.iloc[idx] - p.iloc[idx - 1])
+            rec = rec_by_date.get(d, {})
+            day_indep = (
+                float(rec.get("holdings_pnl", 0.0))
+                + float(rec.get("trade_pnl", 0.0))
+                - float(rec.get("fees", 0.0))
+                + float(rec.get("ca_cash", 0.0))
+            )
+            indep_total += day_indep
+            total_rec_fees += float(rec.get("fees", 0.0))
+            max_daily_err = max(max_daily_err, abs(day_nav_diff - day_indep))
+        reconciliation_error = max(abs(actual_net_pnl - indep_total), max_daily_err)
+        gross_ret = float((p.iloc[-1] + total_rec_fees) / p.iloc[0] - 1.0)
+    elif gross_pnl is not None:
+        indep_net = float(gross_pnl) - float(total_fees)
+        reconciliation_error = abs(actual_net_pnl - indep_net)
+        gross_ret = float((p.iloc[0] + float(gross_pnl)) / p.iloc[0] - 1.0)
+    else:
+        # Without independent gross_pnl or daily_records, unverified fees cannot reconcile to 0
+        reconciliation_error = abs(float(total_fees))
+        gross_ret = float((p.iloc[-1] + float(total_fees)) / p.iloc[0] - 1.0)
+
+    if raise_on_mismatch and reconciliation_error > tolerance:
+        raise ValueError(
+            f"NAV attribution reconciliation mismatch: error={reconciliation_error:.6g} > tol={tolerance:.6g}"
+        )
+
     return {
         "net_cumulative_return": net_ret,
         "gross_cumulative_return": gross_ret,

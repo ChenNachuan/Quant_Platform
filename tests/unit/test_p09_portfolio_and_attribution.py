@@ -118,7 +118,7 @@ def test_p09_reconcile_attribution_with_nav() -> None:
     dates = pd.bdate_range("2025-01-02", periods=5).date
     nav = pd.Series([10000.0, 10100.0, 10050.0, 10200.0, 10300.0], index=dates)
     bench = pd.Series([1.0, 1.005, 1.002, 1.010, 1.015], index=dates)
-    rec = reconcile_attribution_with_nav(nav, bench, total_fees=25.0)
+    rec = reconcile_attribution_with_nav(nav, bench, gross_pnl=325.0, total_fees=25.0)
     assert rec["net_cumulative_return"] == pytest.approx(0.03)
     assert rec["active_cumulative_return"] == pytest.approx(0.03 - 0.015)
     assert rec["reconciliation_error"] == pytest.approx(0.0, abs=1e-12)
