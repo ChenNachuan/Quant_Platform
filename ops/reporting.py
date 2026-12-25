@@ -25,7 +25,9 @@ __all__ = [
     "ANNUALIZATION",
     "REPORTS_DIR",
     "alpha_beta_attribution",
+    "build_daily_attribution_records",
     "interpret_attribution",
+    "reconcile_attribution_with_nav",
     "write_attribution_report",
     "write_daily_report",
 ]
@@ -258,6 +260,93 @@ def write_daily_report(
     return str(path)
 
 
+def build_daily_attribution_records(
+    dates: Sequence[Any],
+    bars: pd.DataFrame,
+    fills: pd.DataFrame,
+    *,
+    initial_holdings: Mapping[str, float] | None = None,
+    corporate_actions: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build independent daily PnL records from holdings, fills, fees, closes, and corporate actions."""
+    closes: dict[tuple[str, str], float] = {}
+    if bars is not None and not bars.empty:
+        for row in bars.to_dict("records"):
+            closes[(_day(row["date"]), str(row["ticker"]))] = float(row["close"])
+
+    fills_by_date: dict[str, list[dict[str, Any]]] = {}
+    if fills is not None and not fills.empty:
+        date_col = "fill_date" if "fill_date" in fills.columns else "date"
+        for row in fills.to_dict("records"):
+            fills_by_date.setdefault(_day(row[date_col]), []).append(row)
+
+    ca_by_date: dict[str, list[Mapping[str, Any]]] = {}
+    if corporate_actions:
+        for ca in corporate_actions:
+            ca_d = ca.get("ex_date") or ca.get("pay_date") or ca.get("date")
+            if ca_d is not None:
+                ca_by_date.setdefault(_day(ca_d), []).append(ca)
+
+    holdings: dict[str, float] = {
+        str(k): float(v) for k, v in (initial_holdings or {}).items()
+    }
+    records: list[dict[str, Any]] = []
+    for idx in range(1, len(dates)):
+        d = dates[idx]
+        d_str = _day(d)
+        d_prev_str = _day(dates[idx - 1])
+
+        ca_cash = 0.0
+        for ca in ca_by_date.get(d_str, ()):
+            ticker = str(ca.get("ticker", ""))
+            kind = str(ca.get("kind") or ca.get("action_type") or "").lower()
+            qty = holdings.get(ticker, 0.0)
+            if kind in ("split", "bonus") and qty > 0:
+                ratio = float(ca.get("split_ratio") or ca.get("ratio") or 1.0)
+                if ratio > 0:
+                    holdings[ticker] = qty * ratio
+            elif kind in ("dividend", "cash_dividend") and qty > 0:
+                dps = float(
+                    ca.get("cash_dividend") or ca.get("dividend_per_share") or 0.0
+                )
+                ca_cash += qty * dps
+
+        holdings_pnl = 0.0
+        for ticker, qty in holdings.items():
+            if qty == 0.0:
+                continue
+            c_cur = closes.get((d_str, ticker))
+            c_prev = closes.get((d_prev_str, ticker))
+            if c_cur is not None and c_prev is not None:
+                holdings_pnl += qty * (c_cur - c_prev)
+
+        trade_pnl = 0.0
+        day_fees = 0.0
+        for row in fills_by_date.get(d_str, ()):
+            ticker = str(row["ticker"])
+            side = str(row["side"]).upper()
+            shares = float(row["shares"])
+            price = float(row["price"])
+            fee = float(row["fee"])
+            signed = shares if side == "BUY" else -shares
+            c_cur = closes.get((d_str, ticker))
+            if c_cur is not None:
+                trade_pnl += signed * (c_cur - price)
+            day_fees += fee
+            holdings[ticker] = holdings.get(ticker, 0.0) + signed
+
+        records.append(
+            {
+                "date": d,
+                "holdings_pnl": holdings_pnl,
+                "trade_pnl": trade_pnl,
+                "fees": day_fees,
+                "ca_cash": ca_cash,
+            }
+        )
+    return records
+
+
 def write_attribution_report(
     alpha_type_id: str,
     quarter: str,
@@ -267,11 +356,42 @@ def write_attribution_report(
     weights: pd.DataFrame,
     factor_returns: pd.DataFrame,
     factor_exposures: pd.DataFrame,
+    nav: pd.Series | None = None,
+    benchmark_nav: pd.Series | None = None,
+    bars: pd.DataFrame | None = None,
+    fills: pd.DataFrame | None = None,
+    daily_records: list[dict[str, Any]] | None = None,
+    initial_holdings: Mapping[str, float] | None = None,
+    corporate_actions: Sequence[Mapping[str, Any]] | None = None,
+    total_fees: float = 0.0,
+    gross_pnl: float | None = None,
+    raise_on_mismatch: bool = True,
 ) -> str:
     """生成 ``attribution_{alpha_type_id}_{quarter}.md`` 并返回文件路径。
 
     包含 Alpha-Beta 回归表、复用 ``factor_contribution`` 的因子贡献拆解表与解读结论。
+    当提供 ``nav`` 与 ``benchmark_nav`` 时，强制执行独立净值对账（失败时抛出异常）。
     """
+    recon: dict[str, Any] | None = None
+    if nav is not None and benchmark_nav is not None:
+        eff_records = daily_records
+        if eff_records is None and bars is not None and fills is not None:
+            eff_records = build_daily_attribution_records(
+                list(nav.index),
+                bars,
+                fills,
+                initial_holdings=initial_holdings,
+                corporate_actions=corporate_actions,
+            )
+        recon = reconcile_attribution_with_nav(
+            nav,
+            benchmark_nav,
+            total_fees=total_fees,
+            gross_pnl=gross_pnl,
+            daily_records=eff_records,
+            raise_on_mismatch=raise_on_mismatch,
+        )
+
     attribution = alpha_beta_attribution(portfolio_returns, benchmark_returns)
     shares = factor_contribution(weights, factor_returns, factor_exposures)
 
@@ -300,6 +420,19 @@ def write_attribution_report(
         "## 解读",
         *([f"- {line}" for line in read] if read else ["- 无适用解读"]),
     ]
+    if recon is not None:
+        lines += [
+            "",
+            "## 独立净值对账",
+            "| 字段 | 值 |",
+            "|---|---|",
+            f"| verified | {recon['verified']} |",
+            f"| reconciliation_error | {recon['reconciliation_error']:.6g} |",
+            f"| net_cumulative_return | {recon['net_cumulative_return']:.6f} |",
+            f"| gross_cumulative_return | {recon['gross_cumulative_return']:.6f} |",
+            f"| benchmark_cumulative_return | {recon['benchmark_cumulative_return']:.6f} |",
+            f"| active_cumulative_return | {recon['active_cumulative_return']:.6f} |",
+        ]
 
     reports = Path(REPORTS_DIR)
     reports.mkdir(parents=True, exist_ok=True)
