@@ -36,29 +36,29 @@ def convert_currency_unit(
     return pd.to_numeric(values, errors="coerce") * scale
 
 
-def _parse_available_timestamp(val: object) -> pd.Timestamp:
-    """Parse timestamp; date-only values conservatively map to end-of-day (23:59:59.999999)."""
-    from datetime import datetime as _datetime
+_EOD_OFFSET = pd.Timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)
 
+
+def _parse_available_timestamp(
+    val: object,
+    *,
+    precision: str | None = None,
+) -> pd.Timestamp:
+    """Parse timestamp with dtype-independent conservative EOD rule for date-only values."""
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return pd.NaT
-    if isinstance(val, str):
-        s = val.strip()
-        ts = pd.Timestamp(s)
-        if pd.isna(ts):
-            return pd.NaT
-        if ":" not in s:
-            return ts.normalize() + pd.Timedelta(
-                hours=23, minutes=59, seconds=59, microseconds=999999
-            )
+    ts = pd.Timestamp(val)
+    if pd.isna(ts):
+        return pd.NaT
+    if precision == "timestamp":
         return ts
-    if isinstance(val, _datetime) or isinstance(val, pd.Timestamp):
-        return pd.Timestamp(val)
-    if isinstance(val, date):
-        return pd.Timestamp(val).normalize() + pd.Timedelta(
-            hours=23, minutes=59, seconds=59, microseconds=999999
-        )
-    return pd.Timestamp(val)
+    if precision == "date":
+        return ts.normalize() + _EOD_OFFSET
+    # Without explicit precision/verified_available_at, any 00:00:00.000000 value
+    # is conservatively treated as end-of-day regardless of str/date/datetime64/Parquet dtype.
+    if ts == ts.normalize():
+        return ts.normalize() + _EOD_OFFSET
+    return ts
 
 
 def select_pit_vintage(
@@ -69,6 +69,8 @@ def select_pit_vintage(
     period_col: str = "report_period",
     published_col: str = "ann_date",
     revision_col: str = "revision_seq",
+    verified_col: str = "verified_available_at",
+    precision_col: str = "ann_precision",
 ) -> pd.DataFrame:
     """Select latest whole-row disclosed version per ``(ticker, report_period)`` as of ``decision_date``."""
     required = {ticker_col, period_col, published_col}
@@ -80,7 +82,28 @@ def select_pit_vintage(
 
     cutoff = _parse_available_timestamp(decision_date)
     work = disclosures.copy()
-    work["_pub_ts"] = work[published_col].map(_parse_available_timestamp)
+    has_verified = verified_col in work.columns
+    has_precision = precision_col in work.columns
+
+    pub_ts_list: list[pd.Timestamp] = []
+    for row in work.to_dict("records"):
+        v_raw = row.get(verified_col) if has_verified else None
+        if (
+            v_raw is not None
+            and not (isinstance(v_raw, float) and np.isnan(v_raw))
+            and not pd.isna(v_raw)
+        ):
+            pub_ts_list.append(_parse_available_timestamp(v_raw, precision="timestamp"))
+        else:
+            prec = (
+                str(row.get(precision_col)).lower()
+                if has_precision and pd.notna(row.get(precision_col))
+                else None
+            )
+            pub_ts_list.append(
+                _parse_available_timestamp(row[published_col], precision=prec)
+            )
+    work["_pub_ts"] = pd.Series(pub_ts_list, index=work.index)
     if work["_pub_ts"].isna().any():
         raise ValueError(f"disclosures contains invalid {published_col!r} timestamps")
     work = work.loc[work["_pub_ts"] <= cutoff].copy()

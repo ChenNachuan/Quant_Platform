@@ -206,6 +206,6 @@
 
 ## 8. P07 PIT 财务时点与因子准入契约（`research/factor/pit.py` & `research/factor/selection.py`）
 
-- **PIT 披露版本选择（`select_pit_vintage`）**：严格按完整时间戳精度 `ann_date <= decision_date` 过滤（禁止 `.normalize()` 抹除日内时分秒）；无明确时分秒的纯日期公告保守按当日 `23:59:59.999999` 生效，禁止在同日盘前/开盘（如 `09:30`）可见；检测同时间戳同修订号的内容冲突并立即报错，并按整行选择最新版本（禁止 `groupby.last` 跨版本按列拼接）。
+- **PIT 披露版本选择（`select_pit_vintage`）**：严格按完整时间戳精度 `ann_date <= decision_date` 过滤（禁止 `.normalize()` 抹除日内时分秒）；无明确 `verified_available_at` 或 `ann_precision="timestamp"` 时，所有零时刻（`00:00:00`）值无论原始 dtype 为 `str / date / datetime64 / Parquet` 一律保守按当日 `23:59:59.999999` 生效；显式提供 `verified_available_at` 或 `ann_precision="timestamp"` 时保留真实午夜时刻；检测同时间戳同修订号的内容冲突并按整行选择最新版本。
 - **YTD 转单季与连续四季度 TTM**：`ytd_to_quarter(..., reset_at_fiscal_year=True)` 按 `ticker` 独立推进且新财年 Q1 自动清零；缺失前置季度时单季值返回 `NaN` 并标记 `quarter_status="missing_prior_quarter"`。`require_four_consecutive_quarters` 仅在连续 4 个季度均完整且有限时输出 TTM，否则返回 `NaN` 并标记 `ttm_status="missing_quarter"`。
 - **实验选列与生产状态隔离**：`run_fit_only_factor_admission` 默认强制要求 `label_available_at` 成熟元数据并在 `fit_end` 内完成质量门控与家族消融，`save_experiment_selection` 独立落盘，不污染生产 `FactorRegistry` 与留出期；`record_multifreq_telemetry` 强制要求有限数值及多折 `fold_ic_deltas` 稳定性证据，拒绝缺失多折、非有限指标、零覆盖或微弱不稳定增量。
