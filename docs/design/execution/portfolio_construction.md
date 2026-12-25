@@ -84,4 +84,4 @@ class PortfolioOptimizer:
 
 - **约束无解不静默放宽**：`IndexEnhancementConfig.allow_relaxation` 默认 `False`；当行业、市值或换手约束联合无解时记录告警并保留前值 `infeasible_retained_prev`，停牌仓位锁定，涨停禁买可卖、跌停禁卖可买严格分离。
 - **手数取整与可交易性复核**：`generate_orders(..., recheck_cash=True)` 接入 `round_to_lots_and_recheck_cash`（默认保持 `recheck_cash=False` 以兼容 `SimBroker` 内部资金拒单测试与 ETF 黄金样本），实际读取 `bars / asof` 核验停牌、`volume <= 0`、涨停禁买、跌停禁卖、T+1 锁仓与订单状态；累计同标的买单核对上限，停牌/拒卖/无持仓卖单不提供买入资金。
-- **归因与 P05 对账**：`reconcile_attribution_with_nav` 使用独立的每日持仓损益、成交损益、费用及公司行动现金流记录（或显式 `gross_pnl - total_fees`）与 P05 实际账户每日 `NAV` 变动核对，禁止用 `active = net - benchmark` 反代恒等式；遗漏费用、重复分红或错误成交金额必须触发非零对账误差并报错。
+- **归因与 P05 对账**：`reconcile_attribution_with_nav` 逐账户交易日核对独立 `daily_records`（拒绝重复日期、缺失记录与非有限值）或 `gross_pnl - total_fees`；缺少独立收益来源时严格模式直接报错、非严格模式显式返回 `verified=False` 与 `reconciliation_error=NaN`。
