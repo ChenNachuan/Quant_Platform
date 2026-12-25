@@ -95,6 +95,40 @@ def save_experiment_selection(
     return out_path
 
 
+def run_fit_only_factor_admission(
+    panel: pd.DataFrame,
+    candidates_by_family: dict[str, list[str]],
+    *,
+    fit_end: str,
+    store_dir: str | Path,
+    experiment_id: str,
+    date_col: str = "date",
+    target_col: str = "target",
+    min_coverage: float = 0.5,
+    min_rank_ic: float = 0.01,
+) -> dict[str, Any]:
+    """Run fit-only family ablation strictly up to ``fit_end`` (never touching holdout)."""
+    work = panel.copy()
+    work[date_col] = pd.to_datetime(work[date_col])
+    cutoff = pd.Timestamp(fit_end)
+    fit_panel = work.loc[work[date_col] <= cutoff].copy()
+    if "label_available_at" in fit_panel.columns:
+        avail = pd.to_datetime(fit_panel["label_available_at"])
+        fit_panel = fit_panel.loc[avail.notna() & (avail <= cutoff)].copy()
+
+    result = ablate_families(
+        fit_panel,
+        candidates_by_family,
+        target_col=target_col,
+        date_col=date_col,
+        min_coverage=min_coverage,
+        min_rank_ic=min_rank_ic,
+    )
+    out_path = save_experiment_selection(store_dir, experiment_id, result)
+    result["selection_path"] = str(out_path)
+    return result
+
+
 def record_multifreq_telemetry(
     *,
     source_freq: str,
@@ -104,17 +138,51 @@ def record_multifreq_telemetry(
     peak_rss_mb: float,
     elapsed_sec: float,
     oos_ic_delta: float,
+    effective_samples: int | None = None,
+    fold_ic_deltas: list[float] | tuple[float, ...] | None = None,
+    min_coverage: float = 0.8,
+    min_effective_samples: int = 20,
+    min_oos_ic_delta: float = 0.001,
+    min_positive_fold_ratio: float = 0.6,
+    max_peak_rss_mb: float | None = None,
+    max_elapsed_sec: float | None = None,
 ) -> dict[str, Any]:
-    """Record snapshot-to-minute coverage, memory, runtime, and OOS admission gate."""
+    """Record snapshot-to-minute coverage, memory, runtime, and multi-gate admission."""
     coverage = float(actual_rows / expected_rows) if expected_rows > 0 else 0.0
+    eff_samples = int(actual_rows if effective_samples is None else effective_samples)
+    reasons: list[str] = []
+    if actual_rows <= 0 or coverage < min_coverage:
+        reasons.append(f"low_coverage:{coverage:.4f}<{min_coverage:.4f}")
+    if eff_samples < min_effective_samples:
+        reasons.append(f"low_effective_samples:{eff_samples}<{min_effective_samples}")
+    if float(oos_ic_delta) < min_oos_ic_delta:
+        reasons.append(f"low_oos_ic_delta:{oos_ic_delta:.6f}<{min_oos_ic_delta:.6f}")
+    if fold_ic_deltas is not None:
+        if len(fold_ic_deltas) == 0:
+            reasons.append("empty_fold_ic_deltas")
+        else:
+            pos_ratio = sum(1 for d in fold_ic_deltas if float(d) > 0.0) / len(
+                fold_ic_deltas
+            )
+            if pos_ratio < min_positive_fold_ratio:
+                reasons.append(
+                    f"unstable_folds:{pos_ratio:.2f}<{min_positive_fold_ratio:.2f}"
+                )
+    if max_peak_rss_mb is not None and float(peak_rss_mb) > max_peak_rss_mb:
+        reasons.append(f"memory_exceeded:{peak_rss_mb:.1f}>{max_peak_rss_mb:.1f}")
+    if max_elapsed_sec is not None and float(elapsed_sec) > max_elapsed_sec:
+        reasons.append(f"elapsed_exceeded:{elapsed_sec:.2f}>{max_elapsed_sec:.2f}")
+
     return {
         "source_freq": source_freq,
         "target_freq": target_freq,
         "expected_rows": int(expected_rows),
         "actual_rows": int(actual_rows),
+        "effective_samples": eff_samples,
         "coverage": coverage,
         "peak_rss_mb": float(peak_rss_mb),
         "elapsed_sec": float(elapsed_sec),
         "oos_ic_delta": float(oos_ic_delta),
-        "admit_multifreq": bool(oos_ic_delta > 0.0),
+        "rejection_reasons": reasons,
+        "admit_multifreq": len(reasons) == 0,
     }
