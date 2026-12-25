@@ -40,6 +40,8 @@ _FACTORS_BY_NAME = {
     )
 }
 
+L2_CACHE_CONTRACT_VERSION = "2"
+
 _EVENT_COLS = [
     "trade_date",
     "ticker",
@@ -104,6 +106,53 @@ def _validate_trade_date_series(
     return normalized
 
 
+def _validate_non_empty_strings(
+    series: pd.Series,
+    *,
+    col_name: str,
+    table_name: str,
+    path: Path,
+) -> None:
+    if series.isna().any():
+        raise ValueError(f"{table_name} contains null {col_name} values: {path}")
+    if (series.astype(str).str.strip() == "").any():
+        raise ValueError(f"{table_name} contains empty {col_name} values: {path}")
+
+
+def _validate_trades_table(
+    trades_df: pd.DataFrame,
+    *,
+    trade_date: pd.Timestamp,
+    target_date_str: str,
+    resolved_trades: Path,
+) -> None:
+    _validate_trade_date_series(
+        trades_df["trade_date"],
+        expected_date=trade_date,
+        table_name="trades",
+        path=resolved_trades,
+    )
+    _validate_non_empty_strings(
+        trades_df["ticker"],
+        col_name="ticker",
+        table_name="trades",
+        path=resolved_trades,
+    )
+    _validate_non_empty_strings(
+        trades_df["exchange_trade_key"],
+        col_name="exchange_trade_key",
+        table_name="trades",
+        path=resolved_trades,
+    )
+    dup_mask = trades_df.duplicated(
+        subset=["trade_date", "ticker", "exchange_trade_key"], keep=False
+    )
+    if dup_mask.any():
+        raise ValueError(
+            f"Duplicate exchange_trade_key in trades for {target_date_str}: {resolved_trades}"
+        )
+
+
 def process_single_day(
     parquet_path: Path,
     *,
@@ -131,23 +180,12 @@ def process_single_day(
     trades_by_key: dict[tuple[str, str], pd.DataFrame] = {}
     empty_trades = pd.DataFrame(columns=trades_df.columns)
     if not trades_df.empty:
-        _validate_trade_date_series(
-            trades_df["trade_date"],
-            expected_date=trade_date,
-            table_name="trades",
-            path=resolved_trades,
+        _validate_trades_table(
+            trades_df,
+            trade_date=trade_date,
+            target_date_str=target_date_str,
+            resolved_trades=resolved_trades,
         )
-        if trades_df["exchange_trade_key"].isna().any():
-            raise ValueError(
-                f"trades contains null exchange_trade_key values: {resolved_trades}"
-            )
-        dup_mask = trades_df.duplicated(
-            subset=["trade_date", "ticker", "exchange_trade_key"], keep=False
-        )
-        if dup_mask.any():
-            raise ValueError(
-                f"Duplicate exchange_trade_key in trades for {target_date_str}: {resolved_trades}"
-            )
         for tk, grp in trades_df.groupby("ticker", sort=False):
             trades_by_key[(target_date_str, str(tk))] = grp
 
@@ -207,6 +245,12 @@ def _compute_events_rows(
         _validate_trade_date_series(
             table.column("trade_date").to_pandas(),
             expected_date=trade_date,
+            table_name="events",
+            path=parquet_path,
+        )
+        _validate_non_empty_strings(
+            table.column("ticker").to_pandas(),
+            col_name="ticker",
             table_name="events",
             path=parquet_path,
         )
@@ -342,6 +386,7 @@ def _process_and_cache_day(
     tmp_path.replace(cache_path)
     meta_payload = {
         "version": MICROSTRUCTURE_FACTOR_VERSION,
+        "cache_contract_version": L2_CACHE_CONTRACT_VERSION,
         "date": ev_path.stem,
         "snapshot_interval_ms": snapshot_interval_ms,
         "tick_size": tick_size,
@@ -366,7 +411,16 @@ def _cache_is_valid(
         return False
     try:
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        cache_rows = pq.ParquetFile(cache_file).metadata.num_rows
+        ev_rows = pq.ParquetFile(ev_path).metadata.num_rows
+        tr_rows = pq.ParquetFile(tr_path).metadata.num_rows
     except (OSError, ValueError):
+        return False
+    if meta.get("cache_contract_version") != L2_CACHE_CONTRACT_VERSION:
+        return False
+    if cache_rows != meta.get("n_rows"):
+        return False
+    if cache_rows == 0 and (ev_rows > 0 or tr_rows > 0):
         return False
     return (
         meta.get("version") == MICROSTRUCTURE_FACTOR_VERSION
