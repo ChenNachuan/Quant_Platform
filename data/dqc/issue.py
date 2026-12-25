@@ -354,6 +354,49 @@ def recheck_exact_asset_date_rule(
     return {"can_close": True, "status": "resolved", "reason": "recheck_passed"}
 
 
+def evaluate_and_persist_recheck(
+    data_root: str | os.PathLike[str],
+    issue: DQCIssue,
+    eval_result: BatchEvaluation,
+    *,
+    recheck_trade_date: str | date,
+    recheck_asset_type: str,
+    retry_completed: bool = True,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Run exact recheck against a BatchEvaluation and persist resolution only if passed."""
+    all_results = list(eval_result.hard_results) + list(eval_result.soft_results)
+    matched = [r for r in all_results if r.rule_id == issue.rule_id]
+    recheck_passed = bool(
+        matched
+        and all(r.action_taken == "pass" and r.failing_count == 0 for r in matched)
+    )
+    verdict = recheck_exact_asset_date_rule(
+        issue,
+        recheck_trade_date=recheck_trade_date,
+        recheck_asset_type=recheck_asset_type,
+        recheck_rule_id=issue.rule_id,
+        retry_completed=retry_completed,
+        recheck_passed=recheck_passed,
+    )
+    if verdict["can_close"]:
+        upd_file = issue_updates_path(data_root)
+        upd_file.parent.mkdir(parents=True, exist_ok=True)
+        ts = updated_at or _now_iso()
+        payload = {
+            "issue_id": issue.issue_id,
+            "status": "resolved",
+            "resolved_at": ts,
+            "updated_at": ts,
+            "resolution": "recheck_passed",
+            "revision": 1,
+        }
+        with FileLock(upd_file):
+            with upd_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return verdict
+
+
 def load_issues(
     data_root: str | os.PathLike[str] = str(DATA_ROOT),
     *,
