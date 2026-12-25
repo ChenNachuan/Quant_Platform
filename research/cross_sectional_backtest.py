@@ -66,6 +66,36 @@ class CrossSectionalBacktest:
         self._broker = broker
         self.nav_series: pd.Series = pd.Series(dtype="float64")
 
+    def _adjust_pending_orders_for_corporate_actions(
+        self,
+        pending_orders: list[dict],
+        actions: list,
+        *,
+        day: date,
+    ) -> list[dict]:
+        """Synchronize target-weight pending orders for pre-open ex-date CAs."""
+        ex_actions = [ca for ca in actions if getattr(ca, "ex_date", None) == day]
+        if not ex_actions:
+            return pending_orders
+        adjusted: list[dict] = []
+        for order in pending_orders:
+            item = dict(order)
+            if item.get("order_basis", "target_weight") != "fixed_shares":
+                for ca in ex_actions:
+                    if ca.ticker != item.get("ticker"):
+                        continue
+                    split_ratio = float(getattr(ca, "split_ratio", 1.0))
+                    cash_div = float(getattr(ca, "cash_dividend_per_share", 0.0))
+                    if split_ratio != 1.0 and item.get("shares") is not None:
+                        item["shares"] = int(round(int(item["shares"]) * split_ratio))
+                    if item.get("limit_price") is not None:
+                        item["limit_price"] = max(
+                            0.01,
+                            (float(item["limit_price"]) - cash_div) / split_ratio,
+                        )
+            adjusted.append(item)
+        return adjusted
+
     def _submit_deferred(
         self,
         day: date,
@@ -118,9 +148,12 @@ class CrossSectionalBacktest:
                     ledger.apply_pre_open_corporate_action(ca, day=day)
 
             if defer_fills and pending_orders:
+                synced_orders = self._adjust_pending_orders_for_corporate_actions(
+                    pending_orders, actions, day=day
+                )
                 results.append(
                     self._submit_deferred(
-                        day, pending_decision_day, pending_weights, pending_orders
+                        day, pending_decision_day, pending_weights, synced_orders
                     )
                 )
                 pending_orders = []

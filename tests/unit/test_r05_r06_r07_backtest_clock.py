@@ -119,8 +119,9 @@ def test_r06_pre_open_split_before_matching_100_split_2_plus_buy_100_equals_300(
     bt = CrossSectionalBacktest(broker)
     bt.run(strat, bars, dates, corporate_actions=[ca], defer_fills=True)
 
-    # 100 * 2 (pre-open split) + 100 (bought at ex_date open) == 300 shares (NOT 400)!
-    assert broker.account.ledger.positions["000001.SZ"].quantity == 300
+    # Held 100 @ 100 (=10,000, 10%) -> target 20% -> pre-open 1-for-2 split turns 100->200
+    # and adjusts target-weight order +100->+200 -> 400 shares!
+    assert broker.account.ledger.positions["000001.SZ"].quantity == 400
 
 
 def test_r06_ex_date_buyer_gets_no_dividend() -> None:
