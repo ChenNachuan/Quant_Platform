@@ -59,6 +59,6 @@ class CrossSectionalBacktest:
 详见 [research/cross_sectional_backtest.py](../../../research/cross_sectional_backtest.py)。
 
 核心约定：
-- 主循环按**每个交易日**推进估值与公司行动，调仓频率（`_select_rebalance_dates(dates, freq)`）独立于估值频率：每个交易日依次执行 `T+1` 待撮合订单结算 → 开盘前公司行动（`apply_corporate_action`）→ 按未复权收盘价 `_mark_to_market` 并记录账户 `nav_series` 与校验资产恒等式 → 若当日为调仓日且非末日，调用 `strategy.on_rebalance` + `generate_orders` 排队至下一交易日。
+- 主循环按**每个交易日**推进估值与公司行动，正式策略回测（`strategies/stock/transalpha/backtest.py`）默认启用严格 `T+1` 时钟（`defer_fills=True`）：每个交易日依次执行 `begin_trading_day()` → 开盘前公司行动（`apply_pre_open_corporate_action`）→ `T+1` 挂单开盘撮合 → 未复权收盘价 `_mark_to_market` → 资产恒等式与独立每日 PnL 对账（`assert_daily_pnl_identity`）→ 收盘登记日快照（`apply_close_corporate_action`）→ 调仓日（非末日）排队次日订单；`defer_fills=False` 仅作历史兼容路径。
 - 正式回测的 `total_return`、`annualized_return`、`volatility`、`sharpe`、`max_drawdown` 全部源自同一实际账户 `nav_series`；`Buffer` 向量化快算与 `price_return_path` 仅作研究诊断。
 - 预测样本与未来标签严格解耦（P01），交易日历对齐标签并记录 `decision_time` / `entry_time` / `label_end_time` / `label_available_at` / `label_status`（P02），逐折特征选择与 Purging 在训练折内完成且 `fold_cache_dir` 绑定参数与输入指纹（P03）。

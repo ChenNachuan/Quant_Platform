@@ -97,4 +97,4 @@ class JournalEntry:
 - 费用字段归属:commission/slippage  Trade,frozen_cash E Order,margin E Position(V3期货)
 - EventType 14枚举是账本内部 Journal的形态,不是对外事件总线
 - Position/Account快照内存维护,crash后从Journal replay恢复
-- **公司行动与资产恒等式（P05）**：`SimAccount` 显式区分 `record_date`（锁定持股）、`ex_date`（拆股/除息并计入 `dividend_receivable` 或直接入账现金）与 `payout_date`（应收股利转现金），按 `(action_id, phase)` 幂等执行，并通过 `assert_asset_identity()` 核对 `cash + frozen_cash + dividend_receivable + market_value == nav`。
+- **公司行动与双恒等式（P05 / R06–R07）**：`SimAccount` 显式区分 `apply_pre_open_corporate_action`（开盘前 `ex_date` 拆股/除息与 `payout_date` 到账）和 `apply_close_corporate_action`（收盘 `record_date` 锁定持股），按 `(action_id, phase)` 幂等执行；通过 `assert_asset_identity()` 核对 `cash + frozen_cash + dividend_receivable + market_value == nav`，并通过 `assert_daily_pnl_identity()` 独立从昨日持仓、当日成交、费用与公司行动对账每日净值增量。
