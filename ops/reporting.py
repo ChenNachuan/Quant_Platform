@@ -260,15 +260,64 @@ def write_daily_report(
     return str(path)
 
 
+def _normalize_corporate_actions(
+    corporate_actions: Sequence[Any] | None,
+) -> list[Any]:
+    """Normalize CorporateAction objects or dicts and deduplicate via P05 resolver."""
+    from datetime import date as date_cls
+
+    from execution.ledger import CorporateAction, resolve_effective_corporate_actions
+
+    if not corporate_actions:
+        return []
+
+    def _to_date(val: Any) -> date_cls | None:
+        if val is None:
+            return None
+        if isinstance(val, date_cls):
+            return val
+        return pd.Timestamp(val).date()
+
+    normalized: list[CorporateAction] = []
+    for raw in corporate_actions:
+        if isinstance(raw, CorporateAction):
+            normalized.append(raw)
+        elif isinstance(raw, Mapping):
+            ex_d = _to_date(raw.get("ex_date"))
+            if ex_d is None:
+                raise ValueError(f"CorporateAction mapping missing ex_date: {raw!r}")
+            rec_d = _to_date(raw.get("record_date")) or ex_d
+            pay_d = _to_date(raw.get("payout_date"))
+            action_id = str(raw.get("action_id") or "")
+            if not action_id:
+                raise ValueError(f"CorporateAction mapping missing action_id: {raw!r}")
+            normalized.append(
+                CorporateAction(
+                    action_id=action_id,
+                    ticker=str(raw["ticker"]),
+                    record_date=rec_d,
+                    ex_date=ex_d,
+                    payout_date=pay_d,
+                    cash_dividend_per_share=float(
+                        raw.get("cash_dividend_per_share", 0.0)
+                    ),
+                    split_ratio=float(raw.get("split_ratio", 1.0)),
+                )
+            )
+        else:
+            raise TypeError(f"Unsupported corporate action type: {type(raw).__name__}")
+    return resolve_effective_corporate_actions(normalized)
+
+
 def build_daily_attribution_records(
     dates: Sequence[Any],
     bars: pd.DataFrame,
     fills: pd.DataFrame,
     *,
     initial_holdings: Mapping[str, float] | None = None,
-    corporate_actions: Sequence[Mapping[str, Any]] | None = None,
+    corporate_actions: Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build independent daily PnL records from holdings, fills, fees, closes, and corporate actions."""
+    """Build independent daily PnL records aligned 1-to-1 with P05 CorporateAction semantics."""
     closes: dict[tuple[str, str], float] = {}
     if bars is not None and not bars.empty:
         for row in bars.to_dict("records"):
@@ -280,46 +329,67 @@ def build_daily_attribution_records(
         for row in fills.to_dict("records"):
             fills_by_date.setdefault(_day(row[date_col]), []).append(row)
 
-    ca_by_date: dict[str, list[Mapping[str, Any]]] = {}
-    if corporate_actions:
-        for ca in corporate_actions:
-            ca_d = ca.get("ex_date") or ca.get("pay_date") or ca.get("date")
-            if ca_d is not None:
-                ca_by_date.setdefault(_day(ca_d), []).append(ca)
-
+    actions = _normalize_corporate_actions(corporate_actions)
     holdings: dict[str, float] = {
         str(k): float(v) for k, v in (initial_holdings or {}).items()
     }
+    recorded_qty: dict[str, int] = {}
+    applied_ex: set[str] = set()
+
+    # Apply any day-0 fills and capture record_date snapshots at close of dates[0]
+    if dates:
+        d0_str = _day(dates[0])
+        d0_obj = pd.Timestamp(dates[0]).date()
+        for row in fills_by_date.get(d0_str, ()):
+            ticker = str(row["ticker"])
+            side = str(row["side"]).upper()
+            shares = float(row["shares"])
+            signed = shares if side == "BUY" else -shares
+            holdings[ticker] = holdings.get(ticker, 0.0) + signed
+        for ca in actions:
+            if ca.record_date == d0_obj and ca.action_id not in recorded_qty:
+                recorded_qty[ca.action_id] = int(round(holdings.get(ca.ticker, 0.0)))
+
     records: list[dict[str, Any]] = []
     for idx in range(1, len(dates)):
         d = dates[idx]
         d_str = _day(d)
+        d_obj = pd.Timestamp(d).date()
         d_prev_str = _day(dates[idx - 1])
 
+        prev_holdings = dict(holdings)
         ca_cash = 0.0
-        for ca in ca_by_date.get(d_str, ()):
-            ticker = str(ca.get("ticker", ""))
-            kind = str(ca.get("kind") or ca.get("action_type") or "").lower()
-            qty = holdings.get(ticker, 0.0)
-            if kind in ("split", "bonus") and qty > 0:
-                ratio = float(ca.get("split_ratio") or ca.get("ratio") or 1.0)
-                if ratio > 0:
-                    holdings[ticker] = qty * ratio
-            elif kind in ("dividend", "cash_dividend") and qty > 0:
-                dps = float(
-                    ca.get("cash_dividend") or ca.get("dividend_per_share") or 0.0
-                )
-                ca_cash += qty * dps
 
+        # 1. Pre-open ex-date split and dividend entitlement (matches SimAccount exactly)
+        for ca in actions:
+            if ca.ex_date == d_obj and ca.action_id not in applied_ex:
+                applied_ex.add(ca.action_id)
+                eligible_qty = recorded_qty.get(
+                    ca.action_id, int(round(holdings.get(ca.ticker, 0.0)))
+                )
+                if eligible_qty > 0:
+                    if ca.split_ratio != 1.0 and holdings.get(ca.ticker, 0.0) > 0.0:
+                        holdings[ca.ticker] = float(
+                            int(round(holdings[ca.ticker] * ca.split_ratio))
+                        )
+                    div_amt = float(eligible_qty) * float(ca.cash_dividend_per_share)
+                    if div_amt > 0.0:
+                        # Recognized once on ex_date (payout_date settles receivable -> cash, 0 NAV delta)
+                        ca_cash += div_amt
+
+        # 2. Holdings PnL: Q_preopen * C_t - Q_prev * C_{t-1}
         holdings_pnl = 0.0
-        for ticker, qty in holdings.items():
-            if qty == 0.0:
+        for ticker in set(prev_holdings) | set(holdings):
+            q_prev = prev_holdings.get(ticker, 0.0)
+            q_preopen = holdings.get(ticker, 0.0)
+            if q_prev == 0.0 and q_preopen == 0.0:
                 continue
             c_cur = closes.get((d_str, ticker))
             c_prev = closes.get((d_prev_str, ticker))
             if c_cur is not None and c_prev is not None:
-                holdings_pnl += qty * (c_cur - c_prev)
+                holdings_pnl += q_preopen * c_cur - q_prev * c_prev
 
+        # 3. Actual fills on day d
         trade_pnl = 0.0
         day_fees = 0.0
         for row in fills_by_date.get(d_str, ()):
@@ -334,6 +404,11 @@ def build_daily_attribution_records(
                 trade_pnl += signed * (c_cur - price)
             day_fees += fee
             holdings[ticker] = holdings.get(ticker, 0.0) + signed
+
+        # 4. Close record-date snapshot for future ex-date entitlements
+        for ca in actions:
+            if ca.record_date == d_obj and ca.action_id not in recorded_qty:
+                recorded_qty[ca.action_id] = int(round(holdings.get(ca.ticker, 0.0)))
 
         records.append(
             {
