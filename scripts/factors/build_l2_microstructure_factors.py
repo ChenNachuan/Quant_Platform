@@ -41,6 +41,7 @@ _FACTORS_BY_NAME = {
 }
 
 _EVENT_COLS = [
+    "trade_date",
     "ticker",
     "timestamp",
     "seq",
@@ -80,6 +81,29 @@ def _file_fingerprint(path: Path) -> str:
     return h.hexdigest()
 
 
+def _validate_trade_date_series(
+    raw_dates: pd.Series,
+    *,
+    expected_date: pd.Timestamp,
+    table_name: str,
+    path: Path,
+) -> pd.Series:
+    if raw_dates.isna().any():
+        raise ValueError(f"{table_name} contains null trade_date values: {path}")
+    parsed = pd.to_datetime(raw_dates, errors="coerce")
+    if parsed.isna().any():
+        raise ValueError(f"{table_name} contains unparseable trade_date values: {path}")
+    normalized = parsed.dt.normalize()
+    bad = normalized != expected_date
+    if bad.any():
+        found = sorted({d.strftime("%Y-%m-%d") for d in normalized[bad]})
+        raise ValueError(
+            f"{table_name} trade_date mismatch in {path}: "
+            f"expected {expected_date.strftime('%Y-%m-%d')}, got {found}"
+        )
+    return normalized
+
+
 def process_single_day(
     parquet_path: Path,
     *,
@@ -94,22 +118,57 @@ def process_single_day(
             f"Unique trades parquet not found for cn_stock_orderflow_trades: {resolved_trades}"
         )
 
+    trade_date = pd.Timestamp(parquet_path.stem).normalize()
+    target_date_str = trade_date.strftime("%Y-%m-%d")
+
     trades_df = pd.read_parquet(resolved_trades)
-    trades_by_ticker: dict[str, pd.DataFrame] = {}
+    for req_col in ("trade_date", "ticker", "exchange_trade_key"):
+        if req_col not in trades_df.columns:
+            raise ValueError(
+                f"trades table missing required {req_col} column: {resolved_trades}"
+            )
+
+    trades_by_key: dict[tuple[str, str], pd.DataFrame] = {}
     empty_trades = pd.DataFrame(columns=trades_df.columns)
     if not trades_df.empty:
+        _validate_trade_date_series(
+            trades_df["trade_date"],
+            expected_date=trade_date,
+            table_name="trades",
+            path=resolved_trades,
+        )
+        if trades_df["exchange_trade_key"].isna().any():
+            raise ValueError(
+                f"trades contains null exchange_trade_key values: {resolved_trades}"
+            )
+        dup_mask = trades_df.duplicated(
+            subset=["trade_date", "ticker", "exchange_trade_key"], keep=False
+        )
+        if dup_mask.any():
+            raise ValueError(
+                f"Duplicate exchange_trade_key in trades for {target_date_str}: {resolved_trades}"
+            )
         for tk, grp in trades_df.groupby("ticker", sort=False):
-            trades_by_ticker[str(tk)] = grp
+            trades_by_key[(target_date_str, str(tk))] = grp
 
     oe = import_orderflow_engine()
     pf = pq.ParquetFile(parquet_path)
-    trade_date = pd.Timestamp(parquet_path.stem)
+    if "trade_date" not in pf.schema_arrow.names:
+        raise ValueError(
+            f"events table missing required trade_date column: {parquet_path}"
+        )
     rows: list[dict[str, object]] = []
 
     for rg_idx in range(pf.num_row_groups):
         table = pf.read_row_group(rg_idx, columns=_EVENT_COLS)
         if table.num_rows == 0:
             continue
+        _validate_trade_date_series(
+            table.column("trade_date").to_pandas(),
+            expected_date=trade_date,
+            table_name="events",
+            path=parquet_path,
+        )
 
         tickers_arr = table.column("ticker").to_numpy(zero_copy_only=False)
         ts_arr = (
@@ -168,7 +227,7 @@ def process_single_day(
                 vol_arr,
                 ev_arr,
                 sd_arr,
-                trades=trades_by_ticker.get(tk_str, empty_trades),
+                trades=trades_by_key.get((target_date_str, tk_str), empty_trades),
                 oe_module=oe,
                 snapshot_interval_ms=snapshot_interval_ms,
                 tick_size=tick_size,
@@ -184,7 +243,7 @@ def process_single_day(
         ends = np.concatenate((boundaries, [len(tickers_arr)]))
         for s, e in zip(starts.tolist(), ends.tolist()):
             tk_str = str(tickers_arr[s])
-            t_slice = trades_by_ticker.get(tk_str, empty_trades)
+            t_slice = trades_by_key.get((target_date_str, tk_str), empty_trades)
             sub_seq = seq_arr[s:e]
             if len(sub_seq) > 1 and np.any(sub_seq[1:] < sub_seq[:-1]):
                 order = np.argsort(sub_seq, kind="mergesort")
