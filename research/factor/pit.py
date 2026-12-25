@@ -36,6 +36,31 @@ def convert_currency_unit(
     return pd.to_numeric(values, errors="coerce") * scale
 
 
+def _parse_available_timestamp(val: object) -> pd.Timestamp:
+    """Parse timestamp; date-only values conservatively map to end-of-day (23:59:59.999999)."""
+    from datetime import datetime as _datetime
+
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return pd.NaT
+    if isinstance(val, str):
+        s = val.strip()
+        ts = pd.Timestamp(s)
+        if pd.isna(ts):
+            return pd.NaT
+        if ":" not in s:
+            return ts.normalize() + pd.Timedelta(
+                hours=23, minutes=59, seconds=59, microseconds=999999
+            )
+        return ts
+    if isinstance(val, _datetime) or isinstance(val, pd.Timestamp):
+        return pd.Timestamp(val)
+    if isinstance(val, date):
+        return pd.Timestamp(val).normalize() + pd.Timedelta(
+            hours=23, minutes=59, seconds=59, microseconds=999999
+        )
+    return pd.Timestamp(val)
+
+
 def select_pit_vintage(
     disclosures: pd.DataFrame,
     decision_date: date | str,
@@ -53,9 +78,9 @@ def select_pit_vintage(
     if disclosures.empty:
         return disclosures.copy()
 
-    cutoff = pd.Timestamp(decision_date)
+    cutoff = _parse_available_timestamp(decision_date)
     work = disclosures.copy()
-    work["_pub_ts"] = pd.to_datetime(work[published_col])
+    work["_pub_ts"] = work[published_col].map(_parse_available_timestamp)
     if work["_pub_ts"].isna().any():
         raise ValueError(f"disclosures contains invalid {published_col!r} timestamps")
     work = work.loc[work["_pub_ts"] <= cutoff].copy()
