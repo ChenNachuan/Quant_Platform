@@ -50,13 +50,20 @@ def compute_data_snapshot_digest(
     panel: pd.DataFrame,
     bars: pd.DataFrame,
     features: tuple[str, ...] | list[str],
+    *,
+    include_labels: bool = True,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for the experiment data snapshot."""
     h = hashlib.sha256()
-    p_cols = [c for c in ("date", "ticker", *features) if c in panel.columns]
+    extra = ["target", "label_available_at"] if include_labels else []
+    p_cols = [c for c in ("date", "ticker", *features, *extra) if c in panel.columns]
     p_sub = panel[p_cols].copy()
     if "date" in p_sub.columns:
         p_sub["date"] = pd.to_datetime(p_sub["date"]).astype(str)
+    if "label_available_at" in p_sub.columns:
+        p_sub["label_available_at"] = pd.to_datetime(
+            p_sub["label_available_at"], errors="coerce"
+        ).astype(str)
     if not p_sub.empty and {"date", "ticker"}.issubset(p_sub.columns):
         p_sub = p_sub.sort_values(["date", "ticker"], kind="mergesort")
     h.update(p_sub.to_csv(index=False).encode("utf-8"))
@@ -87,11 +94,16 @@ def fee_model_cost_dict(fee_model=None) -> dict[str, float]:
     }
 
 
-def extract_actual_fills(bt_results: list[dict[str, Any]]) -> pd.DataFrame:
-    """Extract only executed fills with canonical schema and decision/fill dates."""
+def extract_actual_fills(
+    bt_results: list[dict[str, Any]],
+    *,
+    fee_model=None,
+) -> pd.DataFrame:
+    """Extract only executed fills using outer step fill_date and real settlement fees."""
     rows: list[dict[str, Any]] = []
     for step in bt_results:
         decision_date = str(step.get("date", ""))
+        step_fill_date = step.get("fill_date")
         for raw in step.get("fills", []):
             rec = (
                 dict(raw)
@@ -105,15 +117,29 @@ def extract_actual_fills(bt_results: list[dict[str, Any]]) -> pd.DataFrame:
             if shares <= 0:
                 continue
             price = float(rec.get("fill_price", rec.get("price", 0.0)) or 0.0)
-            fee = float(rec.get("fee", rec.get("commission", 0.0)) or 0.0)
+            side = str(rec.get("side", "")).upper()
+            ticker = str(rec.get("ticker", ""))
+            raw_fee = rec.get("fee", rec.get("commission", rec.get("total_cost")))
+            if raw_fee is not None:
+                fee = float(raw_fee)
+            elif fee_model is not None and price > 0 and shares > 0:
+                fee = float(fee_model.compute(side, price, int(shares), ticker))
+            else:
+                raise ValueError(
+                    f"Executed fill for {ticker!r} is missing settlement fee and no fee_model provided"
+                )
+            fill_date = str(
+                step_fill_date
+                or rec.get("fill_date")
+                or rec.get("date")
+                or decision_date
+            )
             rows.append(
                 {
                     "decision_date": decision_date,
-                    "fill_date": str(
-                        rec.get("fill_date", rec.get("date", decision_date))
-                    ),
-                    "ticker": str(rec.get("ticker", "")),
-                    "side": str(rec.get("side", "")).upper(),
+                    "fill_date": fill_date,
+                    "ticker": ticker,
+                    "side": side,
                     "shares": shares,
                     "price": price,
                     "fee": fee,
@@ -430,174 +456,198 @@ def run_model_family_comparison(
         train_transalpha,
     )
 
+    eff_test_end = test_end or str(pd.to_datetime(bars["date"]).max().date())
+    start_ts = pd.Timestamp(test_start)
+    end_ts = pd.Timestamp(eff_test_end)
     work_panel = panel.copy()
     work_panel["date"] = pd.to_datetime(work_panel["date"])
+    # Restrict evaluation panel to <= test_end (preserving historical training/lookback window)
+    work_panel = work_panel.loc[work_panel["date"] <= end_ts].copy()
     targets = work_panel.loc[
-        work_panel["date"] >= pd.Timestamp(test_start), ["date", "ticker", "target"]
+        (work_panel["date"] >= start_ts) & (work_panel["date"] <= end_ts),
+        ["date", "ticker", "target"],
     ].copy()
     test_bars = bars.copy()
     test_bars["date"] = pd.to_datetime(test_bars["date"])
-    test_bars = test_bars.loc[test_bars["date"] >= pd.Timestamp(test_start)].copy()
+    test_bars = test_bars.loc[
+        (test_bars["date"] >= start_ts) & (test_bars["date"] <= end_ts)
+    ].copy()
     bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
 
+    from execution.fee_model import FeeModel
+
+    fee_model = FeeModel()
     runs_out: list[dict[str, Any]] = []
     nav_by_key: dict[tuple[str, str], pd.Series] = {}
 
-    for model_name in models:
-        for family_name, fam_cols in families.items():
-            if model_name == "linear":
-                scores = train_linear_baseline(
-                    work_panel,
-                    fam_cols,
-                    train_end=train_end,
-                    prediction_start=test_start,
-                )
-            elif model_name == "lightgbm":
-                scores = train_lightgbm_baseline(
-                    work_panel,
-                    fam_cols,
-                    train_end=train_end,
-                    prediction_start=test_start,
-                    params={
-                        "n_estimators": 20,
-                        "learning_rate": 0.05,
-                        "num_leaves": 15,
-                        "random_state": random_state,
-                        "verbosity": -1,
-                    },
-                    require_maturity_metadata=True,
-                )
-            elif model_name == "transalpha":
-                scores = train_transalpha(
-                    work_panel,
-                    fam_cols,
-                    train_end=train_end,
-                    prediction_start=test_start,
-                    seq_len=seq_len,
-                    d_model=d_model,
-                    epochs=epochs,
-                    val_start=val_start,
-                    val_end=val_end,
-                    random_state=random_state,
-                    require_maturity_metadata=True,
-                )
-            else:
-                raise ValueError(f"Unsupported model_name: {model_name!r}")
-
-            broker = SimBroker(
-                {"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}}
-            )
-            strat = TransAlphaTopKStrategy(scores, top_k=top_k, rebalance_freq="daily")
-            bt = CrossSectionalBacktest(broker)
-            bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
-            fills_df = extract_actual_fills(bt_results)
-            nav_series = bt.nav_series
-            nav_by_key[(model_name, family_name)] = nav_series
-
-            # Equal-weight benchmark over test bars for relative drawdown
-            bench_nav = None
-            if not test_bars.empty and "close" in test_bars.columns:
-                bw = test_bars[["date", "ticker", "close"]].copy()
-                bw["close"] = pd.to_numeric(bw["close"], errors="coerce")
-                piv = bw.pivot(
-                    index="date", columns="ticker", values="close"
-                ).sort_index()
-                eq_ret = piv.pct_change().mean(axis=1).fillna(0.0)
-                bench_nav = (1.0 + eq_ret).cumprod()
-                bench_nav.index = pd.to_datetime(bench_nav.index).date
-
-            # Industry & size exposure summary on latest scores if metadata present
-            exposure_summary: dict[str, Any] = {}
-            if not scores.empty and {"industry", "ln_market_cap"}.intersection(
-                work_panel.columns
-            ):
-                meta_cols = [
-                    c
-                    for c in ("date", "ticker", "industry", "ln_market_cap")
-                    if c in work_panel.columns
-                ]
-                joined = scores.merge(
-                    work_panel[meta_cols], on=["date", "ticker"], how="left"
-                )
-                if "ln_market_cap" in joined.columns:
-                    exposure_summary["top_k_mean_ln_mcap"] = float(
-                        joined.sort_values("score", ascending=False)
-                        .groupby("date")
-                        .head(top_k)["ln_market_cap"]
-                        .mean()
+    try:
+        for model_name in models:
+            for family_name, fam_cols in families.items():
+                if model_name == "linear":
+                    scores = train_linear_baseline(
+                        work_panel,
+                        fam_cols,
+                        train_end=train_end,
+                        prediction_start=test_start,
                     )
-                if "industry" in joined.columns:
-                    exposure_summary["top_k_industry_count"] = int(
-                        joined.sort_values("score", ascending=False)
-                        .groupby("date")
-                        .head(top_k)["industry"]
-                        .nunique()
+                elif model_name == "lightgbm":
+                    scores = train_lightgbm_baseline(
+                        work_panel,
+                        fam_cols,
+                        train_end=train_end,
+                        prediction_start=test_start,
+                        params={
+                            "n_estimators": 20,
+                            "learning_rate": 0.05,
+                            "num_leaves": 15,
+                            "random_state": random_state,
+                            "verbosity": -1,
+                        },
+                        require_maturity_metadata=True,
                     )
+                elif model_name == "transalpha":
+                    scores = train_transalpha(
+                        work_panel,
+                        fam_cols,
+                        train_end=train_end,
+                        prediction_start=test_start,
+                        seq_len=seq_len,
+                        d_model=d_model,
+                        epochs=epochs,
+                        val_start=val_start,
+                        val_end=val_end,
+                        random_state=random_state,
+                        require_maturity_metadata=True,
+                    )
+                else:
+                    raise ValueError(f"Unsupported model_name: {model_name!r}")
 
-            diagnostics = {
-                "coverage": evaluate_prediction_coverage(scores, targets),
-                "stratified_ic": evaluate_stratified_ic(scores, targets),
-                "quantile_buckets": compute_quantile_buckets(scores, targets),
-                "buffered": evaluate_buffered_portfolio(
-                    scores, targets, top_k=top_k, buffer_k=buffer_k
-                ),
-                "portfolio_diagnostics": compute_portfolio_diagnostics(
-                    bt_results, net_nav=nav_series, benchmark_nav=bench_nav
-                ),
-                "exposures": exposure_summary,
-            }
-            eff_cfg = {
-                "model": model_name,
-                "family": family_name,
-                "features": list(fam_cols),
-                "seq_len": seq_len,
-                "d_model": d_model,
-                "epochs": epochs,
-                "top_k": top_k,
-                "buffer_k": buffer_k,
-                "random_state": random_state,
-            }
-            manifest = freeze_manifest(
-                commit=resolve_git_commit(),
-                universe_asof=str(bt_dates[-1]) if bt_dates else test_start,
-                features=tuple(fam_cols),
-                data_version=compute_data_snapshot_digest(
-                    work_panel, test_bars, fam_cols
-                ),
-                folds={
-                    "train_end": train_end,
-                    "val": [val_start, val_end],
-                    "test_start": test_start,
-                },
-                label="forward_open_return_1d",
-                costs=fee_model_cost_dict(),
-                seeds=(random_state,),
-                model_name=model_name,
-                feature_family=family_name,
-                architecture_preset="variant",
-                effective_config=eff_cfg,
-                split_tag=split_tag,
-            )
-            run_id = new_run_id(manifest, model_name, family_name)
-            run_dir = save_experiment_run(
-                store_dir,
-                run_id,
-                manifest,
-                eff_cfg,
-                scores,
-                fills_df,
-                nav_series,
-                diagnostics,
-            )
-            runs_out.append(
-                {
-                    "run_id": run_id,
-                    "run_dir": str(run_dir),
+                scores["date"] = pd.to_datetime(scores["date"])
+                scores = scores.loc[
+                    (scores["date"] >= start_ts) & (scores["date"] <= end_ts)
+                ].copy()
+
+                broker = SimBroker(
+                    {"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}}
+                )
+                strat = TransAlphaTopKStrategy(
+                    scores, top_k=top_k, rebalance_freq="daily"
+                )
+                bt = CrossSectionalBacktest(broker)
+                bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
+                fills_df = extract_actual_fills(bt_results, fee_model=fee_model)
+                nav_series = bt.nav_series
+                nav_by_key[(model_name, family_name)] = nav_series
+
+                # Equal-weight benchmark over test bars for relative drawdown
+                bench_nav = None
+                if not test_bars.empty and "close" in test_bars.columns:
+                    bw = test_bars[["date", "ticker", "close"]].copy()
+                    bw["close"] = pd.to_numeric(bw["close"], errors="coerce")
+                    piv = bw.pivot(
+                        index="date", columns="ticker", values="close"
+                    ).sort_index()
+                    eq_ret = piv.pct_change().mean(axis=1).fillna(0.0)
+                    bench_nav = (1.0 + eq_ret).cumprod()
+                    bench_nav.index = pd.to_datetime(bench_nav.index).date
+
+                exposure_summary: dict[str, Any] = {}
+                if not scores.empty and {"industry", "ln_market_cap"}.intersection(
+                    work_panel.columns
+                ):
+                    meta_cols = [
+                        c
+                        for c in ("date", "ticker", "industry", "ln_market_cap")
+                        if c in work_panel.columns
+                    ]
+                    joined = scores.merge(
+                        work_panel[meta_cols], on=["date", "ticker"], how="left"
+                    )
+                    if "ln_market_cap" in joined.columns:
+                        exposure_summary["top_k_mean_ln_mcap"] = float(
+                            joined.sort_values("score", ascending=False)
+                            .groupby("date")
+                            .head(top_k)["ln_market_cap"]
+                            .mean()
+                        )
+                    if "industry" in joined.columns:
+                        exposure_summary["top_k_industry_count"] = int(
+                            joined.sort_values("score", ascending=False)
+                            .groupby("date")
+                            .head(top_k)["industry"]
+                            .nunique()
+                        )
+
+                diagnostics = {
+                    "coverage": evaluate_prediction_coverage(scores, targets),
+                    "stratified_ic": evaluate_stratified_ic(scores, targets),
+                    "quantile_buckets": compute_quantile_buckets(scores, targets),
+                    "buffered": evaluate_buffered_portfolio(
+                        scores, targets, top_k=top_k, buffer_k=buffer_k
+                    ),
+                    "portfolio_diagnostics": compute_portfolio_diagnostics(
+                        bt_results, net_nav=nav_series, benchmark_nav=bench_nav
+                    ),
+                    "exposures": exposure_summary,
+                }
+                eff_cfg = {
                     "model": model_name,
                     "family": family_name,
-                    "diagnostics": diagnostics,
+                    "features": list(fam_cols),
+                    "seq_len": seq_len,
+                    "d_model": d_model,
+                    "epochs": epochs,
+                    "top_k": top_k,
+                    "buffer_k": buffer_k,
+                    "random_state": random_state,
+                    "test_start": test_start,
+                    "test_end": eff_test_end,
                 }
-            )
+                manifest = freeze_manifest(
+                    commit=resolve_git_commit(),
+                    universe_asof=eff_test_end,
+                    features=tuple(fam_cols),
+                    data_version=compute_data_snapshot_digest(
+                        work_panel, test_bars, fam_cols, include_labels=True
+                    ),
+                    folds={
+                        "train_end": train_end,
+                        "val": [val_start, val_end],
+                        "test": [test_start, eff_test_end],
+                    },
+                    label="forward_open_return_1d",
+                    costs=fee_model_cost_dict(fee_model),
+                    seeds=(random_state,),
+                    model_name=model_name,
+                    feature_family=family_name,
+                    architecture_preset="variant",
+                    effective_config=eff_cfg,
+                    split_tag=split_tag,
+                )
+                run_id = new_run_id(manifest, model_name, family_name)
+                run_dir = save_experiment_run(
+                    store_dir,
+                    run_id,
+                    manifest,
+                    eff_cfg,
+                    scores,
+                    fills_df,
+                    nav_series,
+                    diagnostics,
+                )
+                runs_out.append(
+                    {
+                        "run_id": run_id,
+                        "run_dir": str(run_dir),
+                        "model": model_name,
+                        "family": family_name,
+                        "diagnostics": diagnostics,
+                    }
+                )
+    except Exception:
+        if guard is not None and eff_holdout_id is not None:
+            guard.mark_status(eff_holdout_id, "interrupted")
+        raise
 
     paired_comparisons: list[dict[str, Any]] = []
     baseline_key = next(iter(nav_by_key))
@@ -615,8 +665,16 @@ def run_model_family_comparison(
                 ),
             }
         )
-    report = {"runs": runs_out, "paired_comparisons": paired_comparisons}
-    report_path = Path(store_dir) / "comparison_report.json"
+    report = {
+        "runs": runs_out,
+        "paired_comparisons": paired_comparisons,
+        "test_start": test_start,
+        "test_end": eff_test_end,
+    }
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    report_path = (
+        Path(store_dir) / f"comparison_report_{ts_tag}_{uuid.uuid4().hex[:8]}.json"
+    )
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
         json.dumps(report, indent=2, sort_keys=True, default=str),

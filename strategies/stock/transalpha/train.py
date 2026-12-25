@@ -960,12 +960,16 @@ def main(argv: list[str] | None = None) -> None:
         from research.cross_sectional_backtest import CrossSectionalBacktest
         from strategies.stock.transalpha.backtest import TransAlphaTopKStrategy
 
+        from execution.fee_model import FeeModel
+
         test_bars = bars.copy()
         test_bars["date"] = pd.to_datetime(test_bars["date"])
         test_bars = test_bars.loc[
-            test_bars["date"] >= pd.Timestamp(config.test_start)
+            (test_bars["date"] >= pd.Timestamp(config.test_start))
+            & (test_bars["date"] <= pd.Timestamp(config.test_end))
         ].copy()
         bt_dates = sorted(test_bars["date"].dt.date.unique().tolist())
+        fee_model = FeeModel()
         if len(bt_dates) >= 2:
             broker = SimBroker(
                 {"initial_cash": 1_000_000.0, "bars": test_bars, "risk": {}}
@@ -975,7 +979,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             bt = CrossSectionalBacktest(broker)
             bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
-            fills_df = extract_actual_fills(bt_results)
+            fills_df = extract_actual_fills(bt_results, fee_model=fee_model)
             nav_series = bt.nav_series
         else:
             fills_df = extract_actual_fills([])
