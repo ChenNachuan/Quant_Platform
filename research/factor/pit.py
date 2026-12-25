@@ -45,23 +45,37 @@ def select_pit_vintage(
     published_col: str = "ann_date",
     revision_col: str = "revision_seq",
 ) -> pd.DataFrame:
-    """Select latest disclosed row per ``(ticker, report_period)`` as of ``decision_date``."""
+    """Select latest whole-row disclosed version per ``(ticker, report_period)`` as of ``decision_date``."""
+    required = {ticker_col, period_col, published_col}
+    missing = sorted(required - set(disclosures.columns))
+    if missing:
+        raise ValueError(f"disclosures is missing required columns: {missing}")
     if disclosures.empty:
         return disclosures.copy()
-    cutoff = pd.Timestamp(decision_date).normalize()
+
+    cutoff = pd.Timestamp(decision_date)
     work = disclosures.copy()
-    work["_pub_ts"] = pd.to_datetime(work[published_col]).dt.normalize()
+    work["_pub_ts"] = pd.to_datetime(work[published_col])
+    if work["_pub_ts"].isna().any():
+        raise ValueError(f"disclosures contains invalid {published_col!r} timestamps")
     work = work.loc[work["_pub_ts"] <= cutoff].copy()
     if work.empty:
         return work.drop(columns=["_pub_ts"]).reset_index(drop=True)
 
-    sort_cols = [ticker_col, period_col, "_pub_ts"]
+    version_keys = [ticker_col, period_col, "_pub_ts"]
     if revision_col in work.columns:
-        sort_cols.append(revision_col)
-    work = work.sort_values(sort_cols, kind="mergesort")
+        version_keys.append(revision_col)
+    for _, grp in work.groupby(version_keys, sort=False):
+        if len(grp) > 1:
+            dedup = grp.drop(columns=["_pub_ts"]).drop_duplicates()
+            if len(dedup) > 1:
+                raise ValueError(
+                    f"PIT disclosure version conflict for keys={version_keys}"
+                )
+
+    work = work.sort_values(version_keys, kind="mergesort")
     vintage = (
-        work.groupby([ticker_col, period_col], sort=True, as_index=False)
-        .last()
+        work.drop_duplicates(subset=[ticker_col, period_col], keep="last")
         .sort_values([ticker_col, period_col], kind="mergesort")
         .drop(columns=["_pub_ts"])
         .reset_index(drop=True)
