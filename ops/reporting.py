@@ -319,17 +319,22 @@ def reconcile_attribution_with_nav(
     raise_on_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Reconcile portfolio attribution strictly against P05 account NAV dates."""
-    if len(nav.dropna()) < 2:
+    if len(nav) < 2:
         raise ValueError("Need at least 2 account NAV dates to reconcile attribution")
-    p_all = nav.dropna().astype(float)
-    if not np.all(np.isfinite(p_all.to_numpy())):
-        raise ValueError("Non-finite values in account nav series")
-    common = p_all.index.intersection(benchmark_nav.dropna().index)
+    if nav.index.has_duplicates:
+        raise ValueError("Duplicate dates in account nav series")
+    p_all = nav.astype(float)
+    if p_all.isna().any() or not np.all(np.isfinite(p_all.to_numpy())):
+        raise ValueError("Missing or non-finite values in account nav series")
+    if benchmark_nav.index.has_duplicates:
+        raise ValueError("Duplicate dates in benchmark_nav series")
+    b_all = benchmark_nav.astype(float)
+    if b_all.isna().any() or not np.all(np.isfinite(b_all.to_numpy())):
+        raise ValueError("Missing or non-finite values in benchmark_nav series")
+    common = p_all.index.intersection(b_all.index)
     if len(common) < 2:
         raise ValueError("Need at least 2 common dates to reconcile attribution")
-    b_common = benchmark_nav.loc[common].astype(float)
-    if not np.all(np.isfinite(b_common.to_numpy())):
-        raise ValueError("Non-finite values in benchmark_nav series")
+    b_common = b_all.loc[common]
 
     actual_net_pnl = float(p_all.iloc[-1] - p_all.iloc[0])
     net_ret = float(p_all.loc[common].iloc[-1] / p_all.loc[common].iloc[0] - 1.0)
