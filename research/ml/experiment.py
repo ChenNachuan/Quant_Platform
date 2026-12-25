@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 from typing import Any, Literal
 import uuid
 
@@ -16,6 +17,112 @@ import pandas as pd
 from data.storage_ops import FileLock
 
 SplitTag = Literal["dev", "holdout"]
+
+ACTUAL_FILL_COLUMNS: tuple[str, ...] = (
+    "decision_date",
+    "fill_date",
+    "ticker",
+    "side",
+    "shares",
+    "price",
+    "fee",
+    "status",
+)
+_EXECUTED_STATUSES = frozenset({"FILLED", "PARTIAL", "PARTIAL_FILLED"})
+
+
+def resolve_git_commit() -> str:
+    """Return the current repository short Git SHA, or ``'unknown'`` if unavailable."""
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+        return out or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def compute_data_snapshot_digest(
+    panel: pd.DataFrame,
+    bars: pd.DataFrame,
+    features: tuple[str, ...] | list[str],
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint for the experiment data snapshot."""
+    h = hashlib.sha256()
+    p_cols = [c for c in ("date", "ticker", *features) if c in panel.columns]
+    p_sub = panel[p_cols].copy()
+    if "date" in p_sub.columns:
+        p_sub["date"] = pd.to_datetime(p_sub["date"]).astype(str)
+    if not p_sub.empty and {"date", "ticker"}.issubset(p_sub.columns):
+        p_sub = p_sub.sort_values(["date", "ticker"], kind="mergesort")
+    h.update(p_sub.to_csv(index=False).encode("utf-8"))
+    b_cols = [
+        c for c in ("date", "ticker", "open", "close", "volume") if c in bars.columns
+    ]
+    b_sub = bars[b_cols].copy()
+    if "date" in b_sub.columns:
+        b_sub["date"] = pd.to_datetime(b_sub["date"]).astype(str)
+    if not b_sub.empty and {"date", "ticker"}.issubset(b_sub.columns):
+        b_sub = b_sub.sort_values(["date", "ticker"], kind="mergesort")
+    h.update(b_sub.to_csv(index=False).encode("utf-8"))
+    return f"sha256:{h.hexdigest()[:16]}"
+
+
+def fee_model_cost_dict(fee_model=None) -> dict[str, float]:
+    """Serialize actual :class:`FeeModel` rates for manifest provenance."""
+    if fee_model is None:
+        from execution.fee_model import FeeModel
+
+        fee_model = FeeModel()
+    return {
+        "commission_rate": float(fee_model.COMMISSION_RATE),
+        "commission_min": float(fee_model.COMMISSION_MIN),
+        "stamp_tax_rate": float(fee_model.STAMP_TAX_RATE),
+        "transfer_fee_rate": float(fee_model.TRANSFER_FEE_RATE),
+        "slippage_rate": float(fee_model.SLIPPAGE_RATE),
+    }
+
+
+def extract_actual_fills(bt_results: list[dict[str, Any]]) -> pd.DataFrame:
+    """Extract only executed fills with canonical schema and decision/fill dates."""
+    rows: list[dict[str, Any]] = []
+    for step in bt_results:
+        decision_date = str(step.get("date", ""))
+        for raw in step.get("fills", []):
+            rec = (
+                dict(raw)
+                if isinstance(raw, dict)
+                else dict(getattr(raw, "__dict__", {}))
+            )
+            status = str(rec.get("status", "FILLED")).upper()
+            if status not in _EXECUTED_STATUSES:
+                continue
+            shares = float(rec.get("filled_shares", rec.get("shares", 0.0)) or 0.0)
+            if shares <= 0:
+                continue
+            price = float(rec.get("fill_price", rec.get("price", 0.0)) or 0.0)
+            fee = float(rec.get("fee", rec.get("commission", 0.0)) or 0.0)
+            rows.append(
+                {
+                    "decision_date": decision_date,
+                    "fill_date": str(
+                        rec.get("fill_date", rec.get("date", decision_date))
+                    ),
+                    "ticker": str(rec.get("ticker", "")),
+                    "side": str(rec.get("side", "")).upper(),
+                    "shares": shares,
+                    "price": price,
+                    "fee": fee,
+                    "status": status,
+                }
+            )
+    if not rows:
+        return pd.DataFrame(columns=list(ACTUAL_FILL_COLUMNS))
+    return pd.DataFrame(rows, columns=list(ACTUAL_FILL_COLUMNS))
 
 
 @dataclass(frozen=True)
@@ -383,14 +490,49 @@ def run_model_family_comparison(
             strat = TransAlphaTopKStrategy(scores, top_k=top_k, rebalance_freq="daily")
             bt = CrossSectionalBacktest(broker)
             bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
-            fills_rows = [
-                f if isinstance(f, dict) else getattr(f, "__dict__", {"fill": str(f)})
-                for step in bt_results
-                for f in step.get("fills", [])
-            ]
-            fills_df = pd.DataFrame(fills_rows)
+            fills_df = extract_actual_fills(bt_results)
             nav_series = bt.nav_series
             nav_by_key[(model_name, family_name)] = nav_series
+
+            # Equal-weight benchmark over test bars for relative drawdown
+            bench_nav = None
+            if not test_bars.empty and "close" in test_bars.columns:
+                bw = test_bars[["date", "ticker", "close"]].copy()
+                bw["close"] = pd.to_numeric(bw["close"], errors="coerce")
+                piv = bw.pivot(
+                    index="date", columns="ticker", values="close"
+                ).sort_index()
+                eq_ret = piv.pct_change().mean(axis=1).fillna(0.0)
+                bench_nav = (1.0 + eq_ret).cumprod()
+                bench_nav.index = pd.to_datetime(bench_nav.index).date
+
+            # Industry & size exposure summary on latest scores if metadata present
+            exposure_summary: dict[str, Any] = {}
+            if not scores.empty and {"industry", "ln_market_cap"}.intersection(
+                work_panel.columns
+            ):
+                meta_cols = [
+                    c
+                    for c in ("date", "ticker", "industry", "ln_market_cap")
+                    if c in work_panel.columns
+                ]
+                joined = scores.merge(
+                    work_panel[meta_cols], on=["date", "ticker"], how="left"
+                )
+                if "ln_market_cap" in joined.columns:
+                    exposure_summary["top_k_mean_ln_mcap"] = float(
+                        joined.sort_values("score", ascending=False)
+                        .groupby("date")
+                        .head(top_k)["ln_market_cap"]
+                        .mean()
+                    )
+                if "industry" in joined.columns:
+                    exposure_summary["top_k_industry_count"] = int(
+                        joined.sort_values("score", ascending=False)
+                        .groupby("date")
+                        .head(top_k)["industry"]
+                        .nunique()
+                    )
 
             diagnostics = {
                 "coverage": evaluate_prediction_coverage(scores, targets),
@@ -400,8 +542,9 @@ def run_model_family_comparison(
                     scores, targets, top_k=top_k, buffer_k=buffer_k
                 ),
                 "portfolio_diagnostics": compute_portfolio_diagnostics(
-                    bt_results, net_nav=nav_series
+                    bt_results, net_nav=nav_series, benchmark_nav=bench_nav
                 ),
+                "exposures": exposure_summary,
             }
             eff_cfg = {
                 "model": model_name,
@@ -415,22 +558,25 @@ def run_model_family_comparison(
                 "random_state": random_state,
             }
             manifest = freeze_manifest(
-                commit="local",
+                commit=resolve_git_commit(),
                 universe_asof=str(bt_dates[-1]) if bt_dates else test_start,
                 features=tuple(fam_cols),
-                data_version=family_name,
+                data_version=compute_data_snapshot_digest(
+                    work_panel, test_bars, fam_cols
+                ),
                 folds={
                     "train_end": train_end,
                     "val": [val_start, val_end],
                     "test_start": test_start,
                 },
                 label="forward_open_return_1d",
-                costs={"fee_model": "FeeModel"},
+                costs=fee_model_cost_dict(),
                 seeds=(random_state,),
                 model_name=model_name,
                 feature_family=family_name,
                 architecture_preset="variant",
                 effective_config=eff_cfg,
+                split_tag=split_tag,
             )
             run_id = new_run_id(manifest, model_name, family_name)
             run_dir = save_experiment_run(
@@ -469,6 +615,14 @@ def run_model_family_comparison(
                 ),
             }
         )
+    report = {"runs": runs_out, "paired_comparisons": paired_comparisons}
+    report_path = Path(store_dir) / "comparison_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(report, indent=2, sort_keys=True, default=str),
+        encoding="utf-8",
+    )
+    report["report_path"] = str(report_path)
     if guard is not None and eff_holdout_id is not None:
         guard.mark_status(eff_holdout_id, "completed")
-    return {"runs": runs_out, "paired_comparisons": paired_comparisons}
+    return report

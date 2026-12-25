@@ -30,8 +30,12 @@ from research.labeling import (
 )
 from research.ml.experiment import (
     HoldoutGuard,
+    compute_data_snapshot_digest,
+    extract_actual_fills,
+    fee_model_cost_dict,
     freeze_manifest,
     new_run_id,
+    resolve_git_commit,
     save_experiment_run,
 )
 from research.ml.transalpha import (
@@ -971,34 +975,24 @@ def main(argv: list[str] | None = None) -> None:
             )
             bt = CrossSectionalBacktest(broker)
             bt_results = bt.run(strat, test_bars, bt_dates, defer_fills=True)
-            fills_rows = []
-            for step in bt_results:
-                for f in step.get("fills", []):
-                    fills_rows.append(
-                        f
-                        if isinstance(f, dict)
-                        else getattr(f, "__dict__", {"fill": str(f)})
-                    )
-            fills_df = pd.DataFrame(fills_rows)
+            fills_df = extract_actual_fills(bt_results)
             nav_series = bt.nav_series
         else:
-            fills_df = pd.DataFrame(
-                columns=["date", "ticker", "side", "shares", "price"]
-            )
+            fills_df = extract_actual_fills([])
             nav_series = pd.Series(dtype="float64")
 
         manifest = freeze_manifest(
-            commit="local",
+            commit=resolve_git_commit(),
             universe_asof=str(config.test_end),
             features=tuple(features),
-            data_version=str(config.mode),
+            data_version=compute_data_snapshot_digest(panel, bars, features),
             folds={
                 "train": [config.train_start, config.train_end],
                 "val": [config.val_start, config.val_end],
                 "test": [config.test_start, config.test_end],
             },
             label="forward_open_return_1d",
-            costs={"fee_model": "FeeModel"},
+            costs=fee_model_cost_dict(),
             seeds=(int(config.lightgbm_params.get("random_state", 7)),),
             model_name="TransAlpha",
             feature_family=str(config.mode),
