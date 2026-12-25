@@ -81,6 +81,7 @@ def generate_orders(
     fee_model=None,
     max_weight: float | None = None,
     recheck_cash: bool = False,
+    confirmed_cash_only: bool = True,
 ) -> list[dict]:
     """完整订单生成：计算差额 -> 流动性告警（仅记录日志） -> 先卖后买排序。
 
@@ -129,6 +130,7 @@ def generate_orders(
             fee_model=fee_model,
             max_weight=max_weight,
             lot_size=lot_size,
+            confirmed_cash_only=confirmed_cash_only,
         )
     return combined
 
@@ -243,8 +245,18 @@ def round_to_lots_and_recheck_cash(
                 "PARTIAL_FILLED",
             ):
                 continue
-            exec_shares = float(o.get("filled_shares", o["shares"]))
-            exec_price = float(o.get("fill_price", o["limit_price"]))
+            if confirmed_cash_only or status_u in ("PARTIAL", "PARTIAL_FILLED"):
+                raw_filled_shares = o.get("filled_shares")
+                raw_fill_price = o.get("fill_price")
+                if raw_filled_shares is None or raw_fill_price is None:
+                    continue
+                exec_shares = float(raw_filled_shares)
+                exec_price = float(raw_fill_price)
+                if not (math.isfinite(exec_shares) and math.isfinite(exec_price)):
+                    continue
+            else:
+                exec_shares = float(o.get("filled_shares", o["shares"]))
+                exec_price = float(o.get("fill_price", o["limit_price"]))
             if exec_shares <= 0 or exec_price <= 0:
                 continue
             raw_fee = o.get("fee", o.get("commission"))

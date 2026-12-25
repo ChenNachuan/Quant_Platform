@@ -83,5 +83,5 @@ class PortfolioOptimizer:
 ## P09 约束无解保护、取整复核与归因对账（`execution/index_enhancement.py` & `execution/order_generation.py` & `ops/reporting.py`）
 
 - **约束无解不静默放宽**：`IndexEnhancementConfig.allow_relaxation` 默认 `False`；当行业、市值或换手约束联合无解时记录告警并保留前值 `infeasible_retained_prev`，停牌仓位锁定，涨停禁买可卖、跌停禁卖可买严格分离。
-- **手数取整与可交易性复核**：`generate_orders(..., recheck_cash=True)` 接入 `round_to_lots_and_recheck_cash`（默认保持 `recheck_cash=False` 以兼容 `SimBroker` 内部资金拒单测试与 ETF 黄金样本），实际读取 `bars / asof` 核验停牌、`volume <= 0`、涨停禁买、跌停禁卖、T+1 锁仓与订单状态；部分成交卖出严格按 `filled_shares × fill_price - real_fee` 计算回笼，已结算（`already_settled=True`）卖单不重复计入现金。
+- **手数取整与可交易性复核**：`generate_orders(..., recheck_cash=True)` 默认以 `confirmed_cash_only=True` 接入 `round_to_lots_and_recheck_cash`（默认保持 `recheck_cash=False` 以兼容 `SimBroker` 内部资金拒单测试与 ETF 黄金样本），实际读取 `bars / asof` 核验停牌、`volume <= 0`、涨停禁买、跌停禁卖、T+1 锁仓与订单状态；在 `confirmed_cash_only=True` 或 `PARTIAL / PARTIAL_FILLED` 状态下，缺失 `filled_shares` 或 `fill_price` 严禁回退至委托股数/限价，确认回笼金额记为 `0`；部分成交卖出严格按 `filled_shares × fill_price - real_fee` 计算回笼，已结算（`already_settled=True`）卖单不重复计入现金。
 - **归因与 P05 对账**：`reconcile_attribution_with_nav` 在 `dropna` 前严格拒绝原始 `nav / benchmark_nav` 的缺失、`NaN / Inf` 与重复日期；逐账户交易日核对独立 `daily_records`（拒绝重复日期、缺失记录与非有限值）或 `gross_pnl - total_fees`；缺少独立收益来源时严格模式直接报错、非严格模式显式返回 `verified=False` 与 `reconciliation_error=NaN`。
