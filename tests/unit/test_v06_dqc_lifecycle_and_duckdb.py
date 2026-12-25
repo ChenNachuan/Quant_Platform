@@ -140,8 +140,10 @@ def test_v06_recheck_flow_blocks_close_when_rule_fails_after_refetch(
         retry_completed=True,
     )
     assert res_ok["can_close"] is True
-    loaded_after = load_issues(data_root=tmp_path, merge_updates=True)
-    assert loaded_after[0].status == "resolved"
+    assert res_ok["recommended_status"] == "auto_resolved"
+    # Single-writer contract: Platform writes recheck_evidence.jsonl, never issue_updates.jsonl
+    assert not (tmp_path / "dqc" / "issue_updates.jsonl").exists()
+    assert (tmp_path / "dqc" / "recheck_evidence.jsonl").is_file()
 
 
 def test_v06_five_dqc_issue_scenarios_and_source_version(tmp_path: Path) -> None:

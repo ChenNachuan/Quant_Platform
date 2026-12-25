@@ -270,6 +270,23 @@ def _update_is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool
     return None
 
 
+def _exemption_approved(upd: dict[str, Any]) -> bool:
+    detail = upd.get("detail")
+    params = (
+        upd.get("action_params")
+        or (detail.get("action_params") if isinstance(detail, dict) else None)
+        or {}
+    )
+    if not isinstance(params, dict):
+        return False
+    expires = params.get("expires_at")
+    try:
+        valid_date = date.fromisoformat(str(expires)) >= date.today()
+    except (TypeError, ValueError):
+        valid_date = False
+    return bool(params.get("approver") and params.get("scope") and valid_date)
+
+
 def _apply_updates_by_revision(
     by_id: dict[str, dict[str, Any]],
     updates: Sequence[dict[str, Any]],
@@ -294,6 +311,11 @@ def _apply_updates_by_revision(
         elif cur_status in _TERMINAL_STATUSES and cand_status == "open":
             if not bool(upd.get("reopen", False)):
                 continue
+
+        if cand_status == "exempted" and not _exemption_approved(upd):
+            cand_status = "open"
+            upd = dict(upd)
+            upd["status"] = "open"
 
         latest_upd[iid] = upd
         for key in (
@@ -350,8 +372,18 @@ def recheck_exact_asset_date_rule(
     ):
         return {"can_close": False, "status": issue.status, "reason": "scope_mismatch"}
     if not recheck_passed:
-        return {"can_close": False, "status": issue.status, "reason": "recheck_failed"}
-    return {"can_close": True, "status": "resolved", "reason": "recheck_passed"}
+        return {
+            "can_close": False,
+            "status": issue.status,
+            "recommended_status": issue.status,
+            "reason": "recheck_failed",
+        }
+    return {
+        "can_close": True,
+        "status": "resolved",
+        "recommended_status": "auto_resolved",
+        "reason": "recheck_passed",
+    }
 
 
 def evaluate_and_persist_recheck(
@@ -364,7 +396,7 @@ def evaluate_and_persist_recheck(
     retry_completed: bool = True,
     updated_at: str | None = None,
 ) -> dict[str, Any]:
-    """Run exact recheck against a BatchEvaluation and persist resolution only if passed."""
+    """Run exact recheck and append Platform-owned evidence (never writes issue_updates.jsonl)."""
     all_results = list(eval_result.hard_results) + list(eval_result.soft_results)
     matched = [r for r in all_results if r.rule_id == issue.rule_id]
     recheck_passed = bool(
@@ -379,21 +411,26 @@ def evaluate_and_persist_recheck(
         retry_completed=retry_completed,
         recheck_passed=recheck_passed,
     )
-    if verdict["can_close"]:
-        upd_file = issue_updates_path(data_root)
-        upd_file.parent.mkdir(parents=True, exist_ok=True)
-        ts = updated_at or _now_iso()
-        payload = {
-            "issue_id": issue.issue_id,
-            "status": "resolved",
-            "resolved_at": ts,
-            "updated_at": ts,
-            "resolution": "recheck_passed",
-            "revision": 1,
-        }
-        with FileLock(upd_file):
-            with upd_file.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    evidence_file = Path(data_root) / "dqc" / "recheck_evidence.jsonl"
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    ts = updated_at or _now_iso()
+    evidence = {
+        "issue_id": issue.issue_id,
+        "trade_date": _date_str(recheck_trade_date),
+        "asset_type": str(recheck_asset_type),
+        "rule_id": str(issue.rule_id),
+        "retry_completed": bool(retry_completed),
+        "recheck_passed": bool(recheck_passed),
+        "can_close": bool(verdict["can_close"]),
+        "recommended_status": str(verdict.get("recommended_status", issue.status)),
+        "reason": str(verdict["reason"]),
+        "checked_at": ts,
+    }
+    with FileLock(evidence_file):
+        with evidence_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(evidence, ensure_ascii=False) + "\n")
+    verdict["evidence_path"] = str(evidence_file)
+    verdict["checked_at"] = ts
     return verdict
 
 
