@@ -953,6 +953,25 @@ CN_STOCK_ORDERFLOW_EVENTS_SCHEMA = _table(
     unique=["ticker", "trade_date", "seq", "order_id", "event_type", "side"],
 )
 
+CN_STOCK_ORDERFLOW_TRADES_SCHEMA = _table(
+    {
+        "ticker": Column(str, checks=_stock_ticker_check, nullable=False),
+        "trade_date": _date_column(),
+        "exchange_trade_key": Column(str, nullable=False),
+        "timestamp": Column(int, checks=Check.ge(0), nullable=False),
+        "price": Column(int, checks=_non_negative_checks, nullable=False),
+        "volume": Column(int, checks=Check.gt(0), nullable=False),
+        "aggressor_side": Column(
+            int,
+            checks=Check.isin([-1, 0, 1], name="orderflow_aggressor_side"),
+            nullable=False,
+        ),
+        "side_source": Column(str, nullable=False),
+        "quality_flag": _quality_flag_column(),
+    },
+    unique=["ticker", "trade_date", "exchange_trade_key"],
+)
+
 _orderflow_snapshot_book: dict[str, Column] = {}
 for _lvl in range(1, 11):
     _orderflow_snapshot_book[f"bid_price_{_lvl}"] = Column(
@@ -1376,6 +1395,7 @@ PARTITION_PATHS: dict[str, str] = _AliasedDict(
         "cn_stock_tick": "asset/cn_stock_tick/{date}.parquet",
         "cn_stock_tick_l2": "asset/cn_stock_tick_l2/{date}.parquet",
         "cn_stock_orderflow_events": "asset/cn_stock_orderflow_events/{date}.parquet",
+        "cn_stock_orderflow_trades": "asset/cn_stock_orderflow_trades/{date}.parquet",
         "cn_stock_orderflow_snapshots": "asset/cn_stock_orderflow_snapshots/{date}.parquet",
         # 独立 ETF 域 (7)
         "cn_etf_basic": "asset/cn_etf_basic/etf_basic.parquet",
@@ -1440,6 +1460,7 @@ TABLE_FAMILY: dict[str, str] = _AliasedDict(
         "cn_stock_tick": "stock",
         "cn_stock_tick_l2": "stock",
         "cn_stock_orderflow_events": "stock",
+        "cn_stock_orderflow_trades": "stock",
         "cn_stock_orderflow_snapshots": "stock",
         "cn_etf_basic": "etf",
         "cn_etf_bars_daily": "etf",
@@ -1501,6 +1522,7 @@ SCHEMA: dict[str, DataFrameSchema] = _AliasedDict(
         "cn_stock_tick": CN_STOCK_TICK_SCHEMA,
         "cn_stock_tick_l2": CN_STOCK_TICK_L2_SCHEMA,
         "cn_stock_orderflow_events": CN_STOCK_ORDERFLOW_EVENTS_SCHEMA,
+        "cn_stock_orderflow_trades": CN_STOCK_ORDERFLOW_TRADES_SCHEMA,
         "cn_stock_orderflow_snapshots": CN_STOCK_ORDERFLOW_SNAPSHOTS_SCHEMA,
         "cn_etf_basic": CN_ETF_BASIC_SCHEMA,
         "cn_etf_bars_daily": CN_ETF_BARS_DAILY_SCHEMA,

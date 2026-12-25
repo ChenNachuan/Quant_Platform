@@ -159,17 +159,18 @@ def test_orderflow_factors_cont_formula_hours_and_edge_cases():
     assert out.loc[out.ticker.eq("AAA"), "ofi_daily"].iloc[0] == pytest.approx(170)
     assert pd.isna(out.loc[out.ticker.eq("BBB"), "ofi_daily"].iloc[0])
 
-    events = pd.DataFrame(
+    trades = pd.DataFrame(
         {
-            "ticker": ["AAA"] * 4 + ["BBB"],
-            "trade_date": ["2024-01-02"] * 5,
-            "timestamp": [1, 2, 3, 4, 5],
-            "volume": [10, 5, 20, 10, 1],
-            "event_type": [3, 3, 3, 2, 2],
-            "side": [1, -1, 0, 1, 1],
+            "ticker": ["AAA", "AAA", "AAA", "BBB"],
+            "trade_date": ["2024-01-02"] * 4,
+            "exchange_trade_key": ["1", "2", "3", "4"],
+            "timestamp": [1, 2, 3, 4],
+            "price": [100_000, 100_000, 100_000, 100_000],
+            "volume": [10, 5, 20, 0],
+            "aggressor_side": [1, -1, 0, 0],
         }
     )
-    imbalance = TradeImbalance().compute({"cn_stock_orderflow_events": events})
+    imbalance = TradeImbalance().compute({"cn_stock_orderflow_trades": trades})
     assert imbalance.loc[imbalance.ticker.eq("AAA"), "trade_imbalance_daily"].iloc[
         0
     ] == pytest.approx(5 / 35)
@@ -277,7 +278,7 @@ def test_fundamental_factors_and_roe_fallback():
         (IntradayMomentum(), "cn_stock_bars_minute"),
         (AmihudIntraday(), "cn_stock_bars_minute"),
         (OFI(), "cn_stock_orderflow_snapshots"),
-        (TradeImbalance(), "cn_stock_orderflow_events"),
+        (TradeImbalance(), "cn_stock_orderflow_trades"),
         (Reversal5D(), "cn_stock_bars_daily"),
         (Momentum60D(), "cn_stock_bars_daily"),
         (Volatility20D(), "cn_stock_bars_daily"),

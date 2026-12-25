@@ -796,10 +796,28 @@ def _load_experiment_panel(
         ]
     ].copy()
 
+    from factor_library.stock.orderflow import TradeImbalance
+    from factor_library.stock.orderflow_microstructure import (
+        MICROSTRUCTURE_FACTOR_NAMES,
+        MICROSTRUCTURE_FACTOR_VERSION,
+    )
+
+    def _resolve_factor_version(factor_name: str) -> str:
+        if factor_name in MICROSTRUCTURE_FACTOR_NAMES:
+            return MICROSTRUCTURE_FACTOR_VERSION
+        if factor_name == TradeImbalance.name:
+            return TradeImbalance.version
+        return "1.0"
+
     start_year = int(config.train_start[:4])
     end_year = int(config.test_end[:4])
     for name in config.feature_names:
-        factor_dir = root / "factors" / "daily" / name / "v1.0"
+        version = _resolve_factor_version(name)
+        factor_dir = root / "factors" / "daily" / name / f"v{version}"
+        if not factor_dir.exists():
+            raise FileNotFoundError(
+                f"Factor {name!r} version v{version} directory not found: {factor_dir}"
+            )
         factor_files = sorted(
             p
             for p in factor_dir.glob("*.parquet")
@@ -807,6 +825,10 @@ def _load_experiment_panel(
             and p.stem.isdigit()
             and start_year <= int(p.stem) <= end_year
         )
+        if not factor_files:
+            raise FileNotFoundError(
+                f"No parquet partitions for factor {name!r} v{version} in {factor_dir}"
+            )
         factor = (
             pl.scan_parquet(factor_files)
             .filter(

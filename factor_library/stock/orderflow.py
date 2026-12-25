@@ -8,7 +8,6 @@ import pandas as pd
 from data.orderflow_constants import (
     AFTERNOON_END_MS as _AFTERNOON_END,
     AFTERNOON_START_MS as _AFTERNOON_START,
-    EVENT_EXECUTE,
     MORNING_END_MS as _MORNING_END,
     MORNING_START_MS as _MORNING_START,
     NS_PER_MS as _MILLISECOND_NS,
@@ -98,46 +97,45 @@ class OFI(Factor):
 
 
 class TradeImbalance(Factor):
-    """Signed share-volume imbalance of execution events."""
+    """Signed share-volume imbalance from unique trades (v2.0)."""
 
     name = "trade_imbalance_daily"
-    description = "Buy less sell execution volume divided by total execution volume"
+    description = "Buy less sell unique trade volume divided by total trade volume"
     category = "time_series"
     frequency = "daily"
     asset_types = ("equity",)
-    version = "1.0"
+    version = "2.0"
 
     def depends_on(self) -> list[str]:
-        return ["cn_stock_orderflow_events"]
+        return ["cn_stock_orderflow_trades"]
 
     def compute(self, data: dict[str, pd.DataFrame]) -> pd.DataFrame:
-        events = data["cn_stock_orderflow_events"]
-        if events.empty:
+        if "cn_stock_orderflow_trades" not in data:
+            raise ValueError(
+                "trade_imbalance_daily v2.0 requires 'cn_stock_orderflow_trades'"
+            )
+        trades = data["cn_stock_orderflow_trades"]
+        if trades.empty:
             return _empty(self.name)
-        work = _with_date(events)
+        work = _with_date(trades)
         groups = work[["date", "ticker"]].drop_duplicates()
-        execution = work.loc[
-            pd.to_numeric(work["event_type"], errors="coerce").eq(EVENT_EXECUTE)
-        ].copy()
-        if execution.empty:
-            groups[self.name] = np.nan
-        else:
-            volume = pd.to_numeric(execution["volume"], errors="coerce")
-            side = pd.to_numeric(execution["side"], errors="coerce")
-            execution["_volume"] = volume
-            execution["_signed_volume"] = np.where(
-                side.eq(1), volume, np.where(side.eq(-1), -volume, 0.0)
-            )
-            totals = execution.groupby(["date", "ticker"], sort=False)["_volume"].sum(
-                min_count=1
-            )
-            signed = execution.groupby(["date", "ticker"], sort=False)[
-                "_signed_volume"
-            ].sum(min_count=1)
-            value = signed / totals.where(totals > 0)
-            groups = groups.merge(
-                value.rename(self.name).reset_index(), on=["date", "ticker"], how="left"
-            )
+        side_col = "aggressor_side" if "aggressor_side" in work.columns else "side"
+        volume = pd.to_numeric(work["volume"], errors="coerce")
+        side = pd.to_numeric(work[side_col], errors="coerce")
+        work["_volume"] = volume
+        work["_signed_volume"] = np.where(
+            side.eq(1), volume, np.where(side.eq(-1), -volume, 0.0)
+        )
+        totals = work.groupby(["date", "ticker"], sort=False)["_volume"].sum(
+            min_count=1
+        )
+        signed = work.groupby(["date", "ticker"], sort=False)["_signed_volume"].sum(
+            min_count=1
+        )
+        value = signed / totals.where(totals > 0)
+        groups = groups.merge(
+            value.rename(self.name).reset_index(), on=["date", "ticker"], how="left"
+        )
         return groups.sort_values(["date", "ticker"], kind="mergesort").reset_index(
             drop=True
         )

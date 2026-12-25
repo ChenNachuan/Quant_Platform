@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import hashlib
+import json
 import sys
 import time
 from pathlib import Path
@@ -22,6 +24,7 @@ from data.orderflow_export import import_orderflow_engine  # noqa: E402
 from factor_library.stock import orderflow_microstructure as _om  # noqa: E402
 from factor_library.stock.orderflow_microstructure import (  # noqa: E402
     MICROSTRUCTURE_FACTOR_NAMES,
+    MICROSTRUCTURE_FACTOR_VERSION,
     compute_ticker_day_microstructure,
 )
 from research.factor.storage import save_factor_full  # noqa: E402
@@ -60,13 +63,41 @@ def _list_event_files(data_root: Path, start: str, end: str) -> list[Path]:
     return out
 
 
+def _resolve_trades_path(events_path: Path, trades_path: Path | None) -> Path:
+    if trades_path is not None:
+        return trades_path
+    return events_path.parents[1] / "cn_stock_orderflow_trades" / events_path.name
+
+
+def _file_fingerprint(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def process_single_day(
     parquet_path: Path,
     *,
+    trades_path: Path | None = None,
     snapshot_interval_ms: int = 3_000,
     tick_size: int = 100,
 ) -> pd.DataFrame:
-    """按 Row Group 流式读取单日 L2 事件表并用 C++ ``orderflow_engine`` 提取 16 维日频因子。"""
+    """按 Row Group 流式读取单日 L2 事件表与唯一成交表并用 C++ ``orderflow_engine`` 提取 v2 16 维日频因子。"""
+    resolved_trades = _resolve_trades_path(parquet_path, trades_path)
+    if not resolved_trades.exists():
+        raise FileNotFoundError(
+            f"Unique trades parquet not found for cn_stock_orderflow_trades: {resolved_trades}"
+        )
+
+    trades_df = pd.read_parquet(resolved_trades)
+    trades_by_ticker: dict[str, pd.DataFrame] = {}
+    empty_trades = pd.DataFrame(columns=trades_df.columns)
+    if not trades_df.empty:
+        for tk, grp in trades_df.groupby("ticker", sort=False):
+            trades_by_ticker[str(tk)] = grp
+
     oe = import_orderflow_engine()
     pf = pq.ParquetFile(parquet_path)
     trade_date = pd.Timestamp(parquet_path.stem)
@@ -125,6 +156,7 @@ def process_single_day(
                     ev_arr[order],
                     sd_arr[order],
                 )
+            tk_str = str(tickers_arr[0])
             res = compute_ticker_day_microstructure(
                 ts_arr,
                 seq_arr,
@@ -133,12 +165,13 @@ def process_single_day(
                 vol_arr,
                 ev_arr,
                 sd_arr,
+                trades=trades_by_ticker.get(tk_str, empty_trades),
                 oe_module=oe,
                 snapshot_interval_ms=snapshot_interval_ms,
                 tick_size=tick_size,
             )
             res["date"] = trade_date
-            res["ticker"] = str(tickers_arr[0])
+            res["ticker"] = tk_str
             rows.append(res)
             continue
 
@@ -147,6 +180,8 @@ def process_single_day(
         starts = np.concatenate(([0], boundaries))
         ends = np.concatenate((boundaries, [len(tickers_arr)]))
         for s, e in zip(starts.tolist(), ends.tolist()):
+            tk_str = str(tickers_arr[s])
+            t_slice = trades_by_ticker.get(tk_str, empty_trades)
             sub_seq = seq_arr[s:e]
             if len(sub_seq) > 1 and np.any(sub_seq[1:] < sub_seq[:-1]):
                 order = np.argsort(sub_seq, kind="mergesort")
@@ -158,6 +193,7 @@ def process_single_day(
                     vol_arr[s:e][order],
                     ev_arr[s:e][order],
                     sd_arr[s:e][order],
+                    trades=t_slice,
                     oe_module=oe,
                     snapshot_interval_ms=snapshot_interval_ms,
                     tick_size=tick_size,
@@ -171,12 +207,13 @@ def process_single_day(
                     vol_arr[s:e],
                     ev_arr[s:e],
                     sd_arr[s:e],
+                    trades=t_slice,
                     oe_module=oe,
                     snapshot_interval_ms=snapshot_interval_ms,
                     tick_size=tick_size,
                 )
             res["date"] = trade_date
-            res["ticker"] = str(tickers_arr[s])
+            res["ticker"] = tk_str
             rows.append(res)
 
     if not rows:
@@ -187,14 +224,42 @@ def process_single_day(
     )
 
 
-def _process_and_cache_day(args_tuple: tuple[str, str]) -> tuple[str, int, float]:
-    path_str, cache_str = args_tuple
+def _process_and_cache_day(args_tuple: tuple[str, str, str]) -> tuple[str, int, float]:
+    path_str, trades_str, cache_str = args_tuple
+    ev_path = Path(path_str)
+    tr_path = Path(trades_str)
+    cache_path = Path(cache_str)
+    meta_path = cache_path.with_suffix(".meta.json")
     t0 = time.perf_counter()
-    day_df = process_single_day(Path(path_str))
-    tmp_path = Path(cache_str).with_suffix(".parquet.tmp")
+    day_df = process_single_day(ev_path, trades_path=tr_path)
+    tmp_path = cache_path.with_suffix(".parquet.tmp")
     day_df.to_parquet(tmp_path, index=False)
-    tmp_path.replace(cache_str)
-    return Path(path_str).stem, len(day_df), time.perf_counter() - t0
+    tmp_path.replace(cache_path)
+    meta_payload = {
+        "version": MICROSTRUCTURE_FACTOR_VERSION,
+        "date": ev_path.stem,
+        "events_fp": _file_fingerprint(ev_path),
+        "trades_fp": _file_fingerprint(tr_path),
+        "n_rows": len(day_df),
+    }
+    meta_path.write_text(json.dumps(meta_payload, sort_keys=True), encoding="utf-8")
+    return ev_path.stem, len(day_df), time.perf_counter() - t0
+
+
+def _cache_is_valid(cache_file: Path, ev_path: Path, tr_path: Path) -> bool:
+    meta_file = cache_file.with_suffix(".meta.json")
+    if not cache_file.exists() or not meta_file.exists() or not tr_path.exists():
+        return False
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        meta.get("version") == MICROSTRUCTURE_FACTOR_VERSION
+        and meta.get("date") == ev_path.stem
+        and meta.get("events_fp") == _file_fingerprint(ev_path)
+        and meta.get("trades_fp") == _file_fingerprint(tr_path)
+    )
 
 
 def main() -> None:
@@ -216,15 +281,23 @@ def main() -> None:
         print("No event parquet files found.")
         return
 
-    cache_dir = data_root / "factors" / "daily" / "_l2_micro_cache"
+    cache_dir = (
+        data_root
+        / "factors"
+        / "daily"
+        / f"_l2_micro_cache_v{MICROSTRUCTURE_FACTOR_VERSION}"
+    )
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    pending: list[tuple[str, str]] = []
+    pending: list[tuple[str, str, str]] = []
+    selected_cache_files: list[Path] = []
     for path in files:
+        tr_path = _resolve_trades_path(path, None)
         cache_file = cache_dir / f"{path.stem}.parquet"
-        if args.resume and cache_file.exists():
+        selected_cache_files.append(cache_file)
+        if args.resume and _cache_is_valid(cache_file, path, tr_path):
             continue
-        pending.append((str(path), str(cache_file)))
+        pending.append((str(path), str(tr_path), str(cache_file)))
 
     t_all = time.perf_counter()
     print(
@@ -252,10 +325,9 @@ def main() -> None:
                         flush=True,
                     )
 
-    cache_files = sorted(
-        p for p in cache_dir.glob("*.parquet") if not p.name.startswith("._")
+    full = pd.concat(
+        [pd.read_parquet(p) for p in selected_cache_files], ignore_index=True
     )
-    full = pd.concat([pd.read_parquet(p) for p in cache_files], ignore_index=True)
     full["date"] = pd.to_datetime(full["date"])
     full = full.sort_values(["date", "ticker"], kind="mergesort").reset_index(drop=True)
 

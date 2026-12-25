@@ -64,13 +64,15 @@ def _write_synthetic_quant_root(
 def test_r01_load_experiment_panel_preserves_label_metadata_and_calendar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from core.config import use_data_root
+
     dates = list(pd.bdate_range("2025-01-02", periods=6))
     tickers = ["000001.SZ", "000002.SZ"]
     _write_synthetic_quant_root(tmp_path, dates, tickers)
-    monkeypatch.setenv("QUANT_DATA_ROOT", str(tmp_path))
 
     cfg = ExperimentConfig(mode="full_16f")
-    panel, _, _ = _load_experiment_panel(cfg)
+    with use_data_root(tmp_path):
+        panel, _, _ = _load_experiment_panel(cfg)
     for col in (
         "decision_time",
         "entry_time",
