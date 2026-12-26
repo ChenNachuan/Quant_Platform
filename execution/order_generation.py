@@ -369,6 +369,7 @@ def round_to_lots_and_recheck_cash(
             fill_groups.append((None, [o]))
 
     checked_fills: list[dict] = []
+    recovered_delta_by_obj_id: dict[int, float] = {}
     for oid, group_items in fill_groups:
         # Validate individual raw_filled / raw_cum fields first.
         for o in group_items:
@@ -481,7 +482,11 @@ def round_to_lots_and_recheck_cash(
             order_snapshot = None
             uses_shared_batch_snapshot = False
 
-        # Order-level & ticker-level cap checks (preserving B3 & isolating B5 snapshots).
+        # Order-level & ticker-level cap checks (preserving B3, isolating B5 snapshots,
+        # and supporting snapshot-free mixed settlement for B7).
+        order_settled_filled = sum(
+            delta for o, delta in deltas if bool(o.get("already_settled", False))
+        )
         order_total_filled = 0.0
         for o, delta in deltas:
             ticker = str(o["ticker"])
@@ -489,30 +494,39 @@ def round_to_lots_and_recheck_cash(
             rounded_shares = int(submitted_shares // lot_size) * lot_size
             is_settled = bool(o.get("already_settled", False))
 
-            sellable_cap: float | None = (
-                order_snapshot
-                if order_snapshot is not None
-                else (None if is_settled else float(sellable_now.get(ticker, 0)))
-            )
-
-            order_cap_f = float(rounded_shares)
+            cur_sellable_f = float(sellable_now.get(ticker, 0))
             if order_snapshot is not None:
                 order_cap_f = min(
-                    order_cap_f, float((int(order_snapshot) // lot_size) * lot_size)
+                    float(rounded_shares),
+                    float((int(order_snapshot) // lot_size) * lot_size),
                 )
-
-            if sellable_cap is not None and delta > sellable_cap + 1e-9:
-                raise ValueError(
-                    f"Sell filled_shares ({delta}) exceeds sellable quantity "
-                    f"({sellable_cap}) for {ticker}"
-                )
-            if o.get("cumulative_filled_shares") is not None:
-                rc = float(o["cumulative_filled_shares"])
-                if sellable_cap is not None and rc > sellable_cap + 1e-9:
+                if delta > order_snapshot + 1e-9:
                     raise ValueError(
-                        f"Cumulative sell filled_shares ({rc}) exceeds sellable quantity "
-                        f"({sellable_cap}) for {ticker}"
+                        f"Sell filled_shares ({delta}) exceeds sellable quantity "
+                        f"({order_snapshot}) for {ticker}"
                     )
+                if o.get("cumulative_filled_shares") is not None:
+                    rc = float(o["cumulative_filled_shares"])
+                    if rc > order_snapshot + 1e-9:
+                        raise ValueError(
+                            f"Cumulative sell filled_shares ({rc}) exceeds sellable quantity "
+                            f"({order_snapshot}) for {ticker}"
+                        )
+            else:
+                order_cap_f = float(rounded_shares)
+                if not is_settled and delta > cur_sellable_f + 1e-9:
+                    raise ValueError(
+                        f"Sell filled_shares ({delta}) exceeds sellable quantity "
+                        f"({cur_sellable_f}) for {ticker}"
+                    )
+                if o.get("cumulative_filled_shares") is not None:
+                    rc = float(o["cumulative_filled_shares"])
+                    implied_cap = cur_sellable_f + order_settled_filled
+                    if rc > implied_cap + 1e-9:
+                        raise ValueError(
+                            f"Cumulative sell filled_shares ({rc}) exceeds sellable quantity "
+                            f"({implied_cap}) for {ticker}"
+                        )
 
             order_total_filled += delta
             if order_total_filled > order_cap_f + 1e-9 or (
@@ -528,20 +542,20 @@ def round_to_lots_and_recheck_cash(
                 unsettled_filled_by_ticker[ticker] = (
                     unsettled_filled_by_ticker.get(ticker, 0.0) + delta
                 )
-                cur_avail = float(sellable_now.get(ticker, 0))
-                if unsettled_filled_by_ticker[ticker] > cur_avail + 1e-9:
+                if unsettled_filled_by_ticker[ticker] > cur_sellable_f + 1e-9:
                     raise ValueError(
                         f"Total unsettled sell filled_shares ({unsettled_filled_by_ticker[ticker]}) "
-                        f"exceeds current sellable quantity ({cur_avail}) for {ticker}"
+                        f"exceeds current sellable quantity ({cur_sellable_f}) for {ticker}"
                     )
                 sellable_remaining[ticker] = max(
                     0,
-                    int(round(cur_avail - unsettled_filled_by_ticker[ticker])),
+                    int(round(cur_sellable_f - unsettled_filled_by_ticker[ticker])),
                 )
 
             if order_cap_f <= 0:
                 continue
             o["shares"] = int(round(order_cap_f))
+            recovered_delta_by_obj_id[id(o)] = delta
             checked_fills.append(o)
 
         # Cross-order batch snapshot check ONLY for orders using shared submission_sellable.
@@ -621,13 +635,10 @@ def round_to_lots_and_recheck_cash(
             if bool(o.get("already_settled", False)):
                 continue
             status_u = str(o.get("status", "")).upper()
-            if confirmed_cash_only and status_u not in (
-                "FILLED",
-                "PARTIAL",
-                "PARTIAL_FILLED",
-            ):
-                continue
-            if confirmed_cash_only or status_u in ("PARTIAL", "PARTIAL_FILLED"):
+            has_recovered_delta = id(o) in recovered_delta_by_obj_id
+            if confirmed_cash_only:
+                if status_u not in ("FILLED", "PARTIAL", "PARTIAL_FILLED"):
+                    continue
                 raw_filled_shares = o.get("filled_shares")
                 raw_fill_price = o.get("fill_price")
                 if raw_filled_shares is None or raw_fill_price is None:
@@ -636,8 +647,23 @@ def round_to_lots_and_recheck_cash(
                 exec_price = float(raw_fill_price)
                 if not (math.isfinite(exec_shares) and math.isfinite(exec_price)):
                     continue
+            elif has_recovered_delta:
+                exec_shares = recovered_delta_by_obj_id[id(o)]
+                if status_u in ("PARTIAL", "PARTIAL_FILLED") and (
+                    o.get("fill_price") is None
+                ):
+                    continue
+                exec_price = (
+                    float(o["fill_price"])
+                    if o.get("fill_price") is not None
+                    else float(o["limit_price"])
+                )
+                if not (math.isfinite(exec_shares) and math.isfinite(exec_price)):
+                    continue
+            elif status_u in ("PARTIAL", "PARTIAL_FILLED"):
+                continue
             else:
-                exec_shares = float(o.get("filled_shares", o["shares"]))
+                exec_shares = float(o["shares"])
                 exec_price = float(o.get("fill_price", o["limit_price"]))
             if exec_shares <= 0 or exec_price <= 0:
                 continue
