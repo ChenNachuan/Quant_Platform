@@ -200,15 +200,71 @@ def round_to_lots_and_recheck_cash(
             )
         return val_f if val_f is not None else val_c
 
-    normalized_orders: list[dict] = []
+    def _merge_sell_records(dst: dict, src: dict, key_label: object) -> None:
+        src_fee = _extract_fee(src)
+        src_status_u = str(src.get("status", "")).upper()
+        for fld in ("ticker", "order_id", "fill_id", "exec_id"):
+            pv = dst.get(fld)
+            cv = src.get(fld)
+            if pv is not None and cv is not None and str(pv) != str(cv):
+                raise ValueError(
+                    f"Conflicting fill report payload for key={key_label!r} "
+                    f"field={fld!r}: {pv!r} vs {cv!r}"
+                )
+            if pv is None and cv is not None:
+                dst[fld] = cv
+        for fld in (
+            "shares",
+            "limit_price",
+            "filled_shares",
+            "fill_price",
+            "cumulative_filled_shares",
+            "sellable_at_submit",
+        ):
+            pv = dst.get(fld)
+            cv = src.get(fld)
+            if pv is not None and cv is not None:
+                pvf = float(pv)
+                cvf = float(cv)
+                if not (math.isfinite(pvf) and math.isfinite(cvf)):
+                    raise ValueError(
+                        f"Invalid numeric value for key={key_label!r} "
+                        f"field={fld!r}: {pv!r} vs {cv!r}"
+                    )
+                if abs(pvf - cvf) > 1e-9:
+                    raise ValueError(
+                        f"Conflicting fill report payload for key={key_label!r} "
+                        f"field={fld!r}: {pv!r} vs {cv!r}"
+                    )
+            elif pv is None and cv is not None:
+                dst[fld] = cv
+        dst_fee = _extract_fee(dst)
+        if (
+            dst_fee is not None
+            and src_fee is not None
+            and abs(dst_fee - src_fee) > 1e-9
+        ):
+            raise ValueError(
+                f"Conflicting fill report payload for key={key_label!r} "
+                f"field='fee': {dst_fee!r} vs {src_fee!r}"
+            )
+        if dst_fee is None and src_fee is not None:
+            dst["fee"] = src_fee
+        dst["already_settled"] = bool(dst.get("already_settled", False)) or bool(
+            src.get("already_settled", False)
+        )
+        dst_s = str(dst.get("status", "")).upper()
+        if _STATUS_RANK.get(src_status_u, 0) > _STATUS_RANK.get(dst_s, 0):
+            dst["status"] = src.get("status")
+
+    normalized_orders: list[dict | None] = []
     merged_by_id: dict[tuple, int] = {}
     merged_by_cum: dict[tuple, int] = {}
     _STATUS_RANK = {"": 0, "PENDING": 1, "PARTIAL": 2, "PARTIAL_FILLED": 2, "FILLED": 3}
     for raw in orders:
         o = dict(raw)
         if o.get("side") == "SELL":
-            cur_fee = _extract_fee(o)
-            status_u = str(o.get("status", "")).upper()
+            _extract_fee(o)
             order_id = o.get("order_id")
             oid = str(order_id) if order_id is not None else None
             ticker_s = str(o.get("ticker", ""))
@@ -227,76 +283,49 @@ def round_to_lots_and_recheck_cash(
             else:
                 cum_key = None
 
-            match_idx: int | None = None
-            if id_key is not None and id_key in merged_by_id:
-                match_idx = merged_by_id[id_key]
-            elif cum_key is not None and cum_key in merged_by_cum:
+            id_match: int | None = (
+                merged_by_id.get(id_key) if id_key is not None else None
+            )
+            cum_match: int | None = None
+            if cum_key is not None and cum_key in merged_by_cum:
                 cand_idx = merged_by_cum[cum_key]
                 cand = normalized_orders[cand_idx]
+                assert cand is not None
                 cand_uid = cand.get("fill_id", cand.get("exec_id"))
                 if (
                     cand_uid is None
                     or fill_uid is None
                     or str(cand_uid) == str(fill_uid)
                 ):
-                    match_idx = cand_idx
+                    cum_match = cand_idx
 
+            key_label = id_key if id_key is not None else cum_key
+            if id_match is not None and cum_match is not None and id_match != cum_match:
+                target_idx = min(id_match, cum_match)
+                retired_idx = max(id_match, cum_match)
+                target_rec = normalized_orders[target_idx]
+                retired_rec = normalized_orders[retired_idx]
+                assert target_rec is not None and retired_rec is not None
+                _merge_sell_records(target_rec, retired_rec, key_label)
+                _merge_sell_records(target_rec, o, key_label)
+                normalized_orders[retired_idx] = None
+                for k, v in list(merged_by_id.items()):
+                    if v == retired_idx:
+                        merged_by_id[k] = target_idx
+                for k, v in list(merged_by_cum.items()):
+                    if v == retired_idx:
+                        merged_by_cum[k] = target_idx
+                if id_key is not None:
+                    merged_by_id[id_key] = target_idx
+                if cum_key is not None:
+                    merged_by_cum[cum_key] = target_idx
+                continue
+
+            match_idx = id_match if id_match is not None else cum_match
             if match_idx is not None:
                 prev = normalized_orders[match_idx]
-                key_label = id_key if id_key is not None else cum_key
-                for fld in ("ticker", "order_id", "fill_id", "exec_id"):
-                    pv = prev.get(fld)
-                    cv = o.get(fld)
-                    if pv is not None and cv is not None and str(pv) != str(cv):
-                        raise ValueError(
-                            f"Conflicting fill report payload for key={key_label!r} "
-                            f"field={fld!r}: {pv!r} vs {cv!r}"
-                        )
-                    if pv is None and cv is not None:
-                        prev[fld] = cv
-                for fld in (
-                    "shares",
-                    "limit_price",
-                    "filled_shares",
-                    "fill_price",
-                    "cumulative_filled_shares",
-                    "sellable_at_submit",
-                ):
-                    pv = prev.get(fld)
-                    cv = o.get(fld)
-                    if pv is not None and cv is not None:
-                        pvf = float(pv)
-                        cvf = float(cv)
-                        if not (math.isfinite(pvf) and math.isfinite(cvf)):
-                            raise ValueError(
-                                f"Invalid numeric value for key={key_label!r} "
-                                f"field={fld!r}: {pv!r} vs {cv!r}"
-                            )
-                        if abs(pvf - cvf) > 1e-9:
-                            raise ValueError(
-                                f"Conflicting fill report payload for key={key_label!r} "
-                                f"field={fld!r}: {pv!r} vs {cv!r}"
-                            )
-                    elif pv is None and cv is not None:
-                        prev[fld] = cv
-                prev_fee = _extract_fee(prev)
-                if (
-                    prev_fee is not None
-                    and cur_fee is not None
-                    and abs(prev_fee - cur_fee) > 1e-9
-                ):
-                    raise ValueError(
-                        f"Conflicting fill report payload for key={key_label!r} "
-                        f"field='fee': {prev_fee!r} vs {cur_fee!r}"
-                    )
-                if prev_fee is None and cur_fee is not None:
-                    prev["fee"] = cur_fee
-                prev["already_settled"] = bool(
-                    prev.get("already_settled", False)
-                ) or bool(o.get("already_settled", False))
-                prev_s = str(prev.get("status", "")).upper()
-                if _STATUS_RANK.get(status_u, 0) > _STATUS_RANK.get(prev_s, 0):
-                    prev["status"] = o.get("status")
+                assert prev is not None
+                _merge_sell_records(prev, o, key_label)
                 if id_key is not None:
                     merged_by_id[id_key] = match_idx
                 if cum_key is not None and cum_key not in merged_by_cum:
@@ -309,6 +338,11 @@ def round_to_lots_and_recheck_cash(
             if cum_key is not None and cum_key not in merged_by_cum:
                 merged_by_cum[cum_key] = new_idx
         normalized_orders.append(o)
+
+    normalized_orders_clean: list[dict] = [
+        entry for entry in normalized_orders if entry is not None
+    ]
+    normalized_orders = normalized_orders_clean
 
     # Separate SELL fill reports from new SELL orders and BUY orders.
     # Phase A: Validate all SELL fill reports (historical & unsettled) and deduct
