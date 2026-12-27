@@ -94,8 +94,14 @@ def pre_trade_risk_check(
                 f"order limit_price must be strictly positive (NaN refused), "
                 f"got {o['limit_price']!r}"
             )
+        eff_px = o.get("execution_price", o["limit_price"])
+        if not eff_px > 0:
+            raise ValueError(
+                f"order execution_price must be strictly positive (NaN refused), "
+                f"got {eff_px!r}"
+            )
         # 始终按当前阈值重算 skip，避免残留状态破坏幂等性
-        skip = o["side"] == "BUY" and o["shares"] * o["limit_price"] < min_trade
+        skip = o["side"] == "BUY" and o["shares"] * eff_px < min_trade
         o["skip"] = skip
         if not skip:
             active.append(o)
@@ -107,14 +113,15 @@ def pre_trade_risk_check(
     sell_shares: dict[str, int] = {}
     for o in active:
         ticker = o["ticker"]
-        value = o["shares"] * o["limit_price"]
-        if ticker in px and px[ticker] != o["limit_price"]:
+        eff_px = o.get("execution_price", o["limit_price"])
+        value = o["shares"] * eff_px
+        if ticker in px and px[ticker] != eff_px:
             raise ValueError(
                 f"conflicting limit_price for {ticker} in one batch: "
-                f"{px[ticker]!r} vs {o['limit_price']!r} — one price basis "
+                f"{px[ticker]!r} vs {eff_px!r} — one price basis "
                 f"per ticker, or the rule-1 verdict depends on walk order"
             )
-        px.setdefault(ticker, o["limit_price"])
+        px.setdefault(ticker, eff_px)
         if o["side"] == "BUY":
             buy_value[ticker] = buy_value.get(ticker, 0.0) + value
         else:

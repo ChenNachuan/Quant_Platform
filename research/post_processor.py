@@ -161,8 +161,7 @@ def neutralize(
             continue
 
         beta, _, _, _ = lstsq(x[valid], y[valid], rcond=None)
-        fitted = y - x @ beta
-        y[valid] = fitted[valid]
+        y[valid] = y[valid] - (x[valid] @ beta)
         result.loc[group.index, factor_col] = y
 
     result.index = original_index

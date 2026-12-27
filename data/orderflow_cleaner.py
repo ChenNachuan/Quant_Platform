@@ -18,17 +18,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-# 与 Quant_cpp/libs/orderflow_engine/include/orderflow_engine/types.h 严格对齐
-EVENT_ADD: int = 1
-EVENT_CANCEL: int = 2
-EVENT_EXECUTE: int = 3
-EVENT_MODIFY: int = 4
-
-SIDE_BUY: int = 1
-SIDE_SELL: int = -1
-SIDE_UNKNOWN: int = 0
-
-NS_PER_MS: int = 1_000_000
+from data.orderflow_constants import (
+    EVENT_ADD,
+    EVENT_CANCEL,
+    EVENT_EXECUTE,
+    NS_PER_MS,
+    SIDE_BUY,
+    SIDE_SELL,
+    SIDE_UNKNOWN,
+)
 
 # 配置化市场规则（多资产扩展口子）
 MARKET_CONFIG: dict[str, dict[str, Any]] = {
@@ -88,8 +86,21 @@ _COL_ALIASES: dict[str, tuple[str, ...]] = {
     "ask_seq": ("叫卖序号", "卖序号"),
     "bid_seq": ("叫买序号", "买序号"),
     "bs_flag": ("BS标志",),
+    "channel": ("频道代码", "频道"),
     "last_price": ("成交价",),
 }
+
+TRADES_COLUMNS: tuple[str, ...] = (
+    "ticker",
+    "trade_date",
+    "exchange_trade_key",
+    "timestamp",
+    "price",
+    "volume",
+    "aggressor_side",
+    "side_source",
+    "quality_flag",
+)
 
 EVENTS_COLUMNS: tuple[str, ...] = (
     "ticker",
@@ -136,6 +147,7 @@ class CleaningStats:
     raw_trades: int = 0
     raw_snapshots: int = 0
     output_events: int = 0
+    output_trades: int = 0
     output_snapshots: int = 0
     converted_best_price_orders: int = 0
     dropped_best_price_empty: int = 0
@@ -182,8 +194,11 @@ def _read_l2_csv(path: Path, encoding: str = "gb18030") -> pd.DataFrame:
 
 
 def _to_int64(series: pd.Series, default: int = 0) -> np.ndarray:
-    """将数字字符串列转为 int64 数组，空串/非法值回退 default。"""
-    num = pd.to_numeric(series.str.strip(), errors="coerce")
+    """将数字或数字字符串列转为 int64 数组，空串/非法值回退 default。"""
+    if pd.api.types.is_numeric_dtype(series):
+        num = pd.to_numeric(series, errors="coerce")
+    else:
+        num = pd.to_numeric(series.astype(str).str.strip(), errors="coerce")
     return num.fillna(default).astype(np.int64).to_numpy(copy=False)
 
 
@@ -640,6 +655,238 @@ def clean_ticker_frames(
     stats.output_events = len(events_df)
     stats.output_snapshots = len(snap_df)
     return events_df, snap_df, stats
+
+
+def _build_exchange_trade_key(trades_raw: pd.DataFrame, seq: np.ndarray) -> np.ndarray:
+    """Build channel-scoped unique trade key so identical seq across channels never collide."""
+    ch_col = next((c for c in _COL_ALIASES["channel"] if c in trades_raw.columns), None)
+    if ch_col is not None:
+        ch = trades_raw[ch_col].astype(str).str.strip().to_numpy()
+        return np.array(
+            [f"{c}:{int(s)}" for c, s in zip(ch, seq, strict=True)], dtype=object
+        )
+    return np.array([str(int(s)) for s in seq], dtype=object)
+
+
+def clean_unique_trades_szse(
+    orders_raw: pd.DataFrame,
+    trades_raw: pd.DataFrame,
+    *,
+    trade_date: date,
+    ticker: str,
+) -> pd.DataFrame:
+    """Extract deduplicated unique SZSE trades without double-counting dual book updates."""
+    del orders_raw
+    if trades_raw.empty:
+        return pd.DataFrame(columns=TRADES_COLUMNS)
+    cfg = MARKET_CONFIG[resolve_market_key(ticker)]
+    ts = _to_int64(trades_raw[_pick_col(trades_raw, "time")]) * NS_PER_MS
+    seq = _to_int64(trades_raw[_pick_col(trades_raw, "trade_seq")])
+    code = trades_raw[_pick_col(trades_raw, "trade_code")].str.strip().str.upper()
+    price = _to_int64(trades_raw[_pick_col(trades_raw, "trade_price")])
+    vol = _to_int64(trades_raw[_pick_col(trades_raw, "trade_vol")])
+    bid_oid = _to_int64(trades_raw[_pick_col(trades_raw, "bid_seq")])
+    ask_oid = _to_int64(trades_raw[_pick_col(trades_raw, "ask_seq")])
+
+    is_exec = (
+        code.isin(cfg["trade_exec_codes"]).to_numpy() & (ts > 0) & (seq > 0) & (vol > 0)
+    )
+    if not np.any(is_exec):
+        return pd.DataFrame(columns=TRADES_COLUMNS)
+
+    keys = _build_exchange_trade_key(trades_raw, seq)[is_exec]
+    ts_e = ts[is_exec]
+    px_e = np.maximum(price[is_exec], 0)
+    vol_e = vol[is_exec]
+    bid_e = bid_oid[is_exec]
+    ask_e = ask_oid[is_exec]
+
+    is_cont = (ts_e >= 93_000_000 * NS_PER_MS) & (ts_e < 145_700_000 * NS_PER_MS)
+    buy_agg = is_cont & (bid_e > 0) & (ask_e > 0) & (bid_e > ask_e)
+    sell_agg = is_cont & (bid_e > 0) & (ask_e > 0) & (ask_e > bid_e)
+    aggressor = np.where(
+        buy_agg, SIDE_BUY, np.where(sell_agg, SIDE_SELL, SIDE_UNKNOWN)
+    ).astype(np.int64)
+    side_source = np.where(
+        buy_agg | sell_agg,
+        "seq_order",
+        np.where(~is_cont, "auction_unknown", "unknown"),
+    )
+
+    df = pd.DataFrame(
+        {
+            "ticker": ticker,
+            "trade_date": trade_date,
+            "exchange_trade_key": keys,
+            "timestamp": ts_e,
+            "price": px_e,
+            "volume": vol_e,
+            "aggressor_side": aggressor,
+            "side_source": side_source,
+            "quality_flag": np.zeros(len(keys), dtype=np.int64),
+        }
+    )
+    df = df.drop_duplicates(
+        subset=["trade_date", "ticker", "exchange_trade_key"], keep="first"
+    ).sort_values(["timestamp", "exchange_trade_key"], kind="mergesort")
+    return df.reset_index(drop=True)[list(TRADES_COLUMNS)]
+
+
+def clean_unique_trades_sse(
+    orders_raw: pd.DataFrame,
+    trades_raw: pd.DataFrame,
+    *,
+    trade_date: date,
+    ticker: str,
+) -> pd.DataFrame:
+    """Extract deduplicated unique SSE trades preserving explicit BS flag or SIDE_UNKNOWN."""
+    del orders_raw
+    if trades_raw.empty:
+        return pd.DataFrame(columns=TRADES_COLUMNS)
+    ts = _to_int64(trades_raw[_pick_col(trades_raw, "time")]) * NS_PER_MS
+    seq = _to_int64(trades_raw[_pick_col(trades_raw, "trade_seq")])
+    price = _to_int64(trades_raw[_pick_col(trades_raw, "trade_price")])
+    vol = _to_int64(trades_raw[_pick_col(trades_raw, "trade_vol")])
+    bs_col = (
+        _pick_col(trades_raw, "bs_flag") if "BS标志" in trades_raw.columns else None
+    )
+    bs_arr = (
+        trades_raw[bs_col].astype(str).str.strip().str.upper().to_numpy()
+        if bs_col is not None
+        else np.full(len(trades_raw), "", dtype=object)
+    )
+
+    is_exec = (ts > 0) & (vol > 0)
+    if not np.any(is_exec):
+        return pd.DataFrame(columns=TRADES_COLUMNS)
+
+    keys = _build_exchange_trade_key(trades_raw, seq)[is_exec]
+    ts_e = ts[is_exec]
+    px_e = np.maximum(price[is_exec], 0)
+    vol_e = vol[is_exec]
+    bs_e = bs_arr[is_exec]
+
+    is_cont = (ts_e >= 93_000_000 * NS_PER_MS) & (ts_e < 145_700_000 * NS_PER_MS)
+    buy_agg = is_cont & (bs_e == "B")
+    sell_agg = is_cont & (bs_e == "S")
+    aggressor = np.where(
+        buy_agg, SIDE_BUY, np.where(sell_agg, SIDE_SELL, SIDE_UNKNOWN)
+    ).astype(np.int64)
+    side_source = np.where(
+        buy_agg | sell_agg,
+        "exchange_bs_flag",
+        np.where(~is_cont, "auction_unknown", "unknown"),
+    )
+
+    df = pd.DataFrame(
+        {
+            "ticker": ticker,
+            "trade_date": trade_date,
+            "exchange_trade_key": keys,
+            "timestamp": ts_e,
+            "price": px_e,
+            "volume": vol_e,
+            "aggressor_side": aggressor,
+            "side_source": side_source,
+            "quality_flag": np.zeros(len(keys), dtype=np.int64),
+        }
+    )
+    df = df.drop_duplicates(
+        subset=["trade_date", "ticker", "exchange_trade_key"], keep="first"
+    ).sort_values(["timestamp", "exchange_trade_key"], kind="mergesort")
+    return df.reset_index(drop=True)[list(TRADES_COLUMNS)]
+
+
+def clean_unique_trades(
+    orders_raw: pd.DataFrame,
+    trades_raw: pd.DataFrame,
+    *,
+    ticker: str,
+    trade_date: date,
+    market: str | None = None,
+) -> pd.DataFrame:
+    """Dispatch unique trade extraction by exchange market configuration."""
+    market_key = market or resolve_market_key(ticker)
+    if market_key not in MARKET_CONFIG:
+        raise ValueError(f"Unknown market config key: {market_key!r}")
+    if MARKET_CONFIG[market_key]["cancel_in_trade_stream"]:
+        return clean_unique_trades_szse(
+            orders_raw, trades_raw, trade_date=trade_date, ticker=ticker
+        )
+    return clean_unique_trades_sse(
+        orders_raw, trades_raw, trade_date=trade_date, ticker=ticker
+    )
+
+
+def clean_ticker_frames_with_trades(
+    orders_raw: pd.DataFrame,
+    trades_raw: pd.DataFrame,
+    snapshots_raw: pd.DataFrame,
+    *,
+    ticker: str,
+    trade_date: date,
+    market: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, CleaningStats]:
+    """Clean ``(events_df, trades_df, snapshots_df, stats)`` separating book events and unique trades."""
+    events_df, snap_df, stats = clean_ticker_frames(
+        orders_raw,
+        trades_raw,
+        snapshots_raw,
+        ticker=ticker,
+        trade_date=trade_date,
+        market=market,
+    )
+    trades_df = clean_unique_trades(
+        orders_raw,
+        trades_raw,
+        ticker=ticker,
+        trade_date=trade_date,
+        market=market,
+    )
+    stats.output_trades = len(trades_df)
+    return events_df, trades_df, snap_df, stats
+
+
+def clean_ticker_directory_with_trades(
+    ticker_dir: str | Path,
+    *,
+    ticker: str,
+    trade_date: date,
+    encoding: str = "gb18030",
+    require_trades_file: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, CleaningStats]:
+    """读取单只标的目录并清洗返回 ``(events_df, trades_df, snapshots_df, stats)``。"""
+    base = Path(ticker_dir)
+    orders_path = base / "逐笔委托.csv"
+    trades_path = base / "逐笔成交.csv"
+    snaps_path = base / "行情.csv"
+
+    if require_trades_file and not trades_path.exists():
+        raise FileNotFoundError(f"Missing raw trades CSV: {trades_path}")
+
+    orders_raw = (
+        _read_l2_csv(orders_path, encoding=encoding)
+        if orders_path.exists()
+        else pd.DataFrame()
+    )
+    trades_raw = (
+        _read_l2_csv(trades_path, encoding=encoding)
+        if trades_path.exists()
+        else pd.DataFrame()
+    )
+    snaps_raw = (
+        _read_l2_csv(snaps_path, encoding=encoding)
+        if snaps_path.exists()
+        else pd.DataFrame()
+    )
+
+    return clean_ticker_frames_with_trades(
+        orders_raw,
+        trades_raw,
+        snaps_raw,
+        ticker=ticker,
+        trade_date=trade_date,
+    )
 
 
 def clean_ticker_directory(

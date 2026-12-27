@@ -59,6 +59,6 @@ class CrossSectionalBacktest:
 详见 [research/cross_sectional_backtest.py](../../../research/cross_sectional_backtest.py)。
 
 核心约定：
-- 主循环按 `_select_rebalance_dates(dates, freq)` 选出调仓日，每个调仓日依次执行：`_mark_to_market`（按当日收盘价重估净值）→ `strategy.on_rebalance` 输出权重 → `execution.order_generation.generate_orders` 生成目标订单 → `_advance_fill_clock` 推进至下一交易日（T+1）→ `broker.submit_orders(orders)` 完成风控、撮合与账本更新。
-- 内部 `_BrokerAccount` 将 `broker.get_account()` 与 `broker.get_positions()` 适配为 `generate_orders` 与策略所需的统一账户/持仓视图。
-- 截面策略（矩阵计算目标权重）与时序策略（逐 bar 单票信号）最终写入同一 `Journal` 结构，使下游绩效归因与净值对拍接口完全统一。
+- 主循环按**每个交易日**推进估值与公司行动，正式策略回测（`strategies/stock/transalpha/backtest.py`）默认启用严格 `T+1` 时钟（`defer_fills=True`）：先通过 `resolve_effective_corporate_actions` 对 `corporate_actions` 做统一 `action_id` 幂等去重与冲突 fail-fast 校验，使账本与待成交订单共享同一份实际生效公司行动（`order_basis != "fixed_shares"` 按拆股/除息同步调整股数与限价，`fixed_shares` 契约保持不变）；每个交易日依次执行 `begin_trading_day()` → 开盘前公司行动（`apply_pre_open_corporate_action`）→ 跨日待成交目标组合订单同步（`_adjust_pending_orders_for_corporate_actions`）→ `T+1` 挂单开盘撮合 → 未复权收盘价 `_mark_to_market` → 资产恒等式与独立每日 PnL 对账（`assert_daily_pnl_identity`）→ 收盘登记日快照（`apply_close_corporate_action`）→ 调仓日（非末日）排队次日订单；`defer_fills=False` 仅作历史兼容路径。
+- 正式回测的 `total_return`、`annualized_return`、`volatility`、`sharpe`、`max_drawdown` 全部源自同一实际账户 `nav_series`；`Buffer` 向量化快算与 `price_return_path` 仅作研究诊断。
+- 预测样本与未来标签严格解耦（P01），交易日历对齐标签并记录 `decision_time` / `entry_time` / `label_end_time` / `label_available_at` / `label_status`（P02），逐折特征选择与 Purging 在训练折内完成且 `fold_cache_dir` 绑定全窗口特征指纹（含 Purge 区间历史特征）与模型版本（P03 / S01）。

@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.asset_rules import validate_etf_ticker, validate_stock_ticker  # noqa: E402
+from core.config import get_data_root, get_orderflow_verify_bin  # noqa: E402
+from data.orderflow_constants import (  # noqa: E402
+    AFTERNOON_END_NS as CLOSE_AUCT_NS,
+    MORNING_START_NS as OPEN_CONT_NS,
+)
 from data.orderflow_export import export_parquet_ticker_to_bin  # noqa: E402
 from data.storage_schema import PARTITION_PATHS  # noqa: E402
 
@@ -37,15 +41,8 @@ def _asset_domain(ticker: str) -> str:
     raise ValueError(f"Ticker {ticker!r} is neither a valid CN stock nor ETF")
 
 
-DEFAULT_DATA_ROOT = Path(
-    os.environ.get("QUANT_DATA_ROOT", "/Users/nachuan/Documents/Quant_Data")
-)
-DEFAULT_CLI_BIN = Path(
-    "/Users/nachuan/Documents/Quant_cpp/build/libs/orderflow_engine/benchmarks/orderflow_verify_snapshots"
-)
-
-OPEN_CONT_NS = 93_000_000 * 1_000_000  # 09:30:00.000
-CLOSE_AUCT_NS = 145_700_000 * 1_000_000  # 14:57:00.000
+DEFAULT_DATA_ROOT = get_data_root()
+DEFAULT_CLI_BIN = get_orderflow_verify_bin()
 
 
 def _iso_date(token: str) -> str:

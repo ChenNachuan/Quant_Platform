@@ -78,6 +78,7 @@ EXPECTED_TABLES = {
     "cn_stock_tick",
     "cn_stock_tick_l2",
     "cn_stock_orderflow_events",
+    "cn_stock_orderflow_trades",
     "cn_stock_orderflow_snapshots",
     # Independent ETF Domain (7)
     "cn_etf_basic",
@@ -589,6 +590,17 @@ def _valid_row(table: str) -> dict:
             "side": 1,
             "quality_flag": 0,
         },
+        "cn_stock_orderflow_trades": {
+            "ticker": "000001.SZ",
+            "trade_date": D,
+            "exchange_trade_key": "1",
+            "timestamp": 93_000_000_000_000,
+            "price": 105_300,
+            "volume": 100,
+            "aggressor_side": 1,
+            "side_source": "seq_order",
+            "quality_flag": 0,
+        },
         "cn_stock_orderflow_snapshots": {
             "ticker": "000001.SZ",
             "trade_date": D,
@@ -824,10 +836,10 @@ def _valid_df(table: str) -> pd.DataFrame:
 class TestSchemaRegistry:
     def test_exactly_fifty_six_canonical_tables(self):
         assert set(SCHEMA) == EXPECTED_TABLES
-        assert len(SCHEMA) == 56
+        assert len(SCHEMA) == 57
 
     def test_exactly_fifty_one_a_share_tables(self):
-        assert len(A_SHARE_TABLES) == 51
+        assert len(A_SHARE_TABLES) == 52
         assert all(
             not t.startswith("cn_futures_") and t != "factor" for t in A_SHARE_TABLES
         )
@@ -838,11 +850,11 @@ class TestSchemaRegistry:
 
     def test_partition_paths_cover_all_tables(self):
         assert set(PARTITION_PATHS) == EXPECTED_TABLES
-        assert len(PARTITION_PATHS) == 56
+        assert len(PARTITION_PATHS) == 57
 
     def test_table_family_covers_all_tables(self):
         assert set(TABLE_FAMILY) == EXPECTED_TABLES
-        assert len(TABLE_FAMILY) == 56
+        assert len(TABLE_FAMILY) == 57
 
     def test_no_ext_or_shared_cn_reference_dirs(self):
         for table, path in PARTITION_PATHS.items():

@@ -90,7 +90,7 @@ class SimBroker(Broker):
             initial_cash=config["initial_cash"],
             account_id=config.get("account_id", "sim"),
         )
-        self._fee_model = FeeModel()
+        self._fee_model = config.get("fee_model") or FeeModel()
         self._bars = config["bars"]
         self._fill_basis = config.get("fill_basis", FILL_BASIS_T1_OPEN)
         if self._fill_basis not in VALID_FILL_BASES:
@@ -138,25 +138,34 @@ class SimBroker(Broker):
         results: list[dict] = []
         for o in orders:
             if check.is_blocked(o["ticker"]):
-                results.append({
-                    **o, "status": "REJECTED",
-                    "reject_reason": "risk_blocked",
-                })
+                results.append(
+                    {
+                        **o,
+                        "status": "REJECTED",
+                        "reject_reason": "risk_blocked",
+                    }
+                )
                 continue
             if o.get("skip"):
-                results.append({
-                    **o, "status": "REJECTED",
-                    "reject_reason": "skip_flag",
-                })
+                results.append(
+                    {
+                        **o,
+                        "status": "REJECTED",
+                        "reject_reason": "skip_flag",
+                    }
+                )
                 continue
 
             # (b) 查询成交价
             price = self._lookup_fill_price(o)
             if price is None:
-                results.append({
-                    **o, "status": "REJECTED",
-                    "reject_reason": "no_price",
-                })
+                results.append(
+                    {
+                        **o,
+                        "status": "REJECTED",
+                        "reject_reason": "no_price",
+                    }
+                )
                 continue
 
             # (c) 账本结算
@@ -164,10 +173,13 @@ class SimBroker(Broker):
                 self._settle(o, price)
             except (ValueError, TypeError) as exc:
                 logger.warning("settlement failed for %s: %s", o.get("ticker"), exc)
-                results.append({
-                    **o, "status": "REJECTED",
-                    "reject_reason": f"settlement: {exc}",
-                })
+                results.append(
+                    {
+                        **o,
+                        "status": "REJECTED",
+                        "reject_reason": f"settlement: {exc}",
+                    }
+                )
                 continue
 
             results.append({**o, "status": "FILLED", "fill_price": price})
@@ -251,7 +263,5 @@ def create_broker(mode: str, config: dict) -> Broker:
     if mode == "sim":
         return SimBroker(config)
     if mode == "qmt":
-        raise NotImplementedError(
-            "QmtBroker is the V2 slot — not implemented in V1"
-        )
+        raise NotImplementedError("QmtBroker is the V2 slot — not implemented in V1")
     raise ValueError(f"unknown broker mode {mode!r}, expected 'sim' or 'qmt'")

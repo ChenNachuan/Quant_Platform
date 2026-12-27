@@ -50,3 +50,8 @@ V3+实现,当前只登记路径,不实现代码。
 - 特征输出为标准DataFrame,聚合后走factor存储规范
 - L2表schema见storage_schema.md的V3+预留
 - 不需要:新事件类型、新时间模型、tick回放引擎、on_tick()策略接口
+
+### P04 订单事件与唯一成交契约（v2.0）
+- **48B C++ LOB ABI 保持不变**：`cn_stock_orderflow_events`（`EVENT_ADD`/`EVENT_CANCEL`/`EVENT_EXECUTE`）仅用于盘口重建，不承载唯一成交方向契约。
+- **唯一成交事实表**：`data/orderflow_cleaner.py` 提供 `clean_unique_trades_szse` / `clean_unique_trades_sse` / `clean_unique_trades`（输出 `TRADES_COLUMNS`，主键 `(trade_date, ticker, exchange_trade_key)`），按频道隔离序号、撤单贡献为 0、保留 `SIDE_UNKNOWN = 0`（严禁默认卖出）。
+- **v2 微观结构因子隔离与局部替换契约（R03–R04 / S02–S03 / T01–T02 / U01–U02）**：`scripts/data_processing/build_orderflow_l2.py` 生产端同步输出股票 `cn_stock_orderflow_events`、`cn_stock_orderflow_trades` 与 `cn_stock_orderflow_snapshots`（ETF 保持现有边界），resume 校验缺 `trades` 不跳过；`factor_library/stock/orderflow_microstructure.py`（`v2.0`）与 `TradeImbalance`（`v2.0`）强制依赖 `cn_stock_orderflow_trades`；`scripts/factors/build_l2_microstructure_factors.py::process_single_day` 严格校验 `events` 与 `trades` 内部 `trade_date` 与目标文件名日期一致（保留有事件无成交的合法语义；无事件有成交立即 fail-fast；无事件无成交为空日、默认不删除既有历史；非空事件返回空结果立即 fail-fast）、`ticker` 与 `exchange_trade_key` 非空/非空白字符串、按 `(trade_date, ticker)` 对齐，并校验 `(trade_date, ticker, exchange_trade_key)` 唯一性（校验失败立即 fail-fast 且不破坏既有因子）；中间缓存通过独立的 `L2_CACHE_CONTRACT_VERSION`（保持因子经济版本 `v2.0` 不变）与缓存行数一致性校验管理，缺少该版本字段的旧缓存或与非空输入矛盾的空缓存自动失效并重新执行完整校验；增量局部重建仅基于**通过完整性校验的非空结果**派生 `processed_dates`，通过 `save_factor_replace_range(..., dates=processed_dates)`（默认 `allow_empty_delete=False` 禁止空数据隐式删除历史）仅替换已处理交易日并保持 `metadata.json` 与磁盘一致，全量覆盖需显式传 `--full-overwrite`；`train.py::_load_experiment_panel` 显式解析因子版本，严禁静默回退至 `v1.0`。

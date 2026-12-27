@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import pandas as pd
 from scipy.stats import linregress
 
@@ -24,7 +25,9 @@ __all__ = [
     "ANNUALIZATION",
     "REPORTS_DIR",
     "alpha_beta_attribution",
+    "build_daily_attribution_records",
     "interpret_attribution",
+    "reconcile_attribution_with_nav",
     "write_attribution_report",
     "write_daily_report",
 ]
@@ -257,6 +260,168 @@ def write_daily_report(
     return str(path)
 
 
+def _normalize_corporate_actions(
+    corporate_actions: Sequence[Any] | None,
+) -> list[Any]:
+    """Normalize CorporateAction objects or dicts and deduplicate via P05 resolver."""
+    from datetime import date as date_cls
+
+    from execution.ledger import CorporateAction, resolve_effective_corporate_actions
+
+    if not corporate_actions:
+        return []
+
+    def _to_date(val: Any) -> date_cls | None:
+        if val is None:
+            return None
+        if isinstance(val, date_cls):
+            return val
+        return pd.Timestamp(val).date()
+
+    normalized: list[CorporateAction] = []
+    for raw in corporate_actions:
+        if isinstance(raw, CorporateAction):
+            normalized.append(raw)
+        elif isinstance(raw, Mapping):
+            ex_d = _to_date(raw.get("ex_date"))
+            if ex_d is None:
+                raise ValueError(f"CorporateAction mapping missing ex_date: {raw!r}")
+            rec_d = _to_date(raw.get("record_date")) or ex_d
+            pay_d = _to_date(raw.get("payout_date"))
+            action_id = str(raw.get("action_id") or "")
+            if not action_id:
+                raise ValueError(f"CorporateAction mapping missing action_id: {raw!r}")
+            normalized.append(
+                CorporateAction(
+                    action_id=action_id,
+                    ticker=str(raw["ticker"]),
+                    record_date=rec_d,
+                    ex_date=ex_d,
+                    payout_date=pay_d,
+                    cash_dividend_per_share=float(
+                        raw.get("cash_dividend_per_share", 0.0)
+                    ),
+                    split_ratio=float(raw.get("split_ratio", 1.0)),
+                )
+            )
+        else:
+            raise TypeError(f"Unsupported corporate action type: {type(raw).__name__}")
+    return resolve_effective_corporate_actions(normalized)
+
+
+def build_daily_attribution_records(
+    dates: Sequence[Any],
+    bars: pd.DataFrame,
+    fills: pd.DataFrame,
+    *,
+    initial_holdings: Mapping[str, float] | None = None,
+    corporate_actions: Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build independent daily PnL records aligned 1-to-1 with P05 CorporateAction semantics."""
+    closes: dict[tuple[str, str], float] = {}
+    if bars is not None and not bars.empty:
+        for row in bars.to_dict("records"):
+            closes[(_day(row["date"]), str(row["ticker"]))] = float(row["close"])
+
+    fills_by_date: dict[str, list[dict[str, Any]]] = {}
+    if fills is not None and not fills.empty:
+        date_col = "fill_date" if "fill_date" in fills.columns else "date"
+        for row in fills.to_dict("records"):
+            fills_by_date.setdefault(_day(row[date_col]), []).append(row)
+
+    actions = _normalize_corporate_actions(corporate_actions)
+    holdings: dict[str, float] = {
+        str(k): float(v) for k, v in (initial_holdings or {}).items()
+    }
+    recorded_qty: dict[str, int] = {}
+    applied_ex: set[str] = set()
+
+    # Apply any day-0 fills and capture record_date snapshots at close of dates[0]
+    if dates:
+        d0_str = _day(dates[0])
+        d0_obj = pd.Timestamp(dates[0]).date()
+        for row in fills_by_date.get(d0_str, ()):
+            ticker = str(row["ticker"])
+            side = str(row["side"]).upper()
+            shares = float(row["shares"])
+            signed = shares if side == "BUY" else -shares
+            holdings[ticker] = holdings.get(ticker, 0.0) + signed
+        for ca in actions:
+            if ca.record_date == d0_obj and ca.action_id not in recorded_qty:
+                recorded_qty[ca.action_id] = int(round(holdings.get(ca.ticker, 0.0)))
+
+    records: list[dict[str, Any]] = []
+    for idx in range(1, len(dates)):
+        d = dates[idx]
+        d_str = _day(d)
+        d_obj = pd.Timestamp(d).date()
+        d_prev_str = _day(dates[idx - 1])
+
+        prev_holdings = dict(holdings)
+        ca_cash = 0.0
+
+        # 1. Pre-open ex-date split and dividend entitlement (matches SimAccount exactly)
+        for ca in actions:
+            if ca.ex_date == d_obj and ca.action_id not in applied_ex:
+                applied_ex.add(ca.action_id)
+                eligible_qty = recorded_qty.get(
+                    ca.action_id, int(round(holdings.get(ca.ticker, 0.0)))
+                )
+                if eligible_qty > 0:
+                    if ca.split_ratio != 1.0 and holdings.get(ca.ticker, 0.0) > 0.0:
+                        holdings[ca.ticker] = float(
+                            int(round(holdings[ca.ticker] * ca.split_ratio))
+                        )
+                    div_amt = float(eligible_qty) * float(ca.cash_dividend_per_share)
+                    if div_amt > 0.0:
+                        # Recognized once on ex_date (payout_date settles receivable -> cash, 0 NAV delta)
+                        ca_cash += div_amt
+
+        # 2. Holdings PnL: Q_preopen * C_t - Q_prev * C_{t-1}
+        holdings_pnl = 0.0
+        for ticker in set(prev_holdings) | set(holdings):
+            q_prev = prev_holdings.get(ticker, 0.0)
+            q_preopen = holdings.get(ticker, 0.0)
+            if q_prev == 0.0 and q_preopen == 0.0:
+                continue
+            c_cur = closes.get((d_str, ticker))
+            c_prev = closes.get((d_prev_str, ticker))
+            if c_cur is not None and c_prev is not None:
+                holdings_pnl += q_preopen * c_cur - q_prev * c_prev
+
+        # 3. Actual fills on day d
+        trade_pnl = 0.0
+        day_fees = 0.0
+        for row in fills_by_date.get(d_str, ()):
+            ticker = str(row["ticker"])
+            side = str(row["side"]).upper()
+            shares = float(row["shares"])
+            price = float(row["price"])
+            fee = float(row["fee"])
+            signed = shares if side == "BUY" else -shares
+            c_cur = closes.get((d_str, ticker))
+            if c_cur is not None:
+                trade_pnl += signed * (c_cur - price)
+            day_fees += fee
+            holdings[ticker] = holdings.get(ticker, 0.0) + signed
+
+        # 4. Close record-date snapshot for future ex-date entitlements
+        for ca in actions:
+            if ca.record_date == d_obj and ca.action_id not in recorded_qty:
+                recorded_qty[ca.action_id] = int(round(holdings.get(ca.ticker, 0.0)))
+
+        records.append(
+            {
+                "date": d,
+                "holdings_pnl": holdings_pnl,
+                "trade_pnl": trade_pnl,
+                "fees": day_fees,
+                "ca_cash": ca_cash,
+            }
+        )
+    return records
+
+
 def write_attribution_report(
     alpha_type_id: str,
     quarter: str,
@@ -266,11 +431,42 @@ def write_attribution_report(
     weights: pd.DataFrame,
     factor_returns: pd.DataFrame,
     factor_exposures: pd.DataFrame,
+    nav: pd.Series | None = None,
+    benchmark_nav: pd.Series | None = None,
+    bars: pd.DataFrame | None = None,
+    fills: pd.DataFrame | None = None,
+    daily_records: list[dict[str, Any]] | None = None,
+    initial_holdings: Mapping[str, float] | None = None,
+    corporate_actions: Sequence[Mapping[str, Any]] | None = None,
+    total_fees: float = 0.0,
+    gross_pnl: float | None = None,
+    raise_on_mismatch: bool = True,
 ) -> str:
     """生成 ``attribution_{alpha_type_id}_{quarter}.md`` 并返回文件路径。
 
     包含 Alpha-Beta 回归表、复用 ``factor_contribution`` 的因子贡献拆解表与解读结论。
+    当提供 ``nav`` 与 ``benchmark_nav`` 时，强制执行独立净值对账（失败时抛出异常）。
     """
+    recon: dict[str, Any] | None = None
+    if nav is not None and benchmark_nav is not None:
+        eff_records = daily_records
+        if eff_records is None and bars is not None and fills is not None:
+            eff_records = build_daily_attribution_records(
+                list(nav.index),
+                bars,
+                fills,
+                initial_holdings=initial_holdings,
+                corporate_actions=corporate_actions,
+            )
+        recon = reconcile_attribution_with_nav(
+            nav,
+            benchmark_nav,
+            total_fees=total_fees,
+            gross_pnl=gross_pnl,
+            daily_records=eff_records,
+            raise_on_mismatch=raise_on_mismatch,
+        )
+
     attribution = alpha_beta_attribution(portfolio_returns, benchmark_returns)
     shares = factor_contribution(weights, factor_returns, factor_exposures)
 
@@ -299,9 +495,122 @@ def write_attribution_report(
         "## 解读",
         *([f"- {line}" for line in read] if read else ["- 无适用解读"]),
     ]
+    if recon is not None:
+        lines += [
+            "",
+            "## 独立净值对账",
+            "| 字段 | 值 |",
+            "|---|---|",
+            f"| verified | {recon['verified']} |",
+            f"| reconciliation_error | {recon['reconciliation_error']:.6g} |",
+            f"| net_cumulative_return | {recon['net_cumulative_return']:.6f} |",
+            f"| gross_cumulative_return | {recon['gross_cumulative_return']:.6f} |",
+            f"| benchmark_cumulative_return | {recon['benchmark_cumulative_return']:.6f} |",
+            f"| active_cumulative_return | {recon['active_cumulative_return']:.6f} |",
+        ]
 
     reports = Path(REPORTS_DIR)
     reports.mkdir(parents=True, exist_ok=True)
     path = reports / f"attribution_{alpha_type_id}_{quarter}.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(path)
+
+
+def reconcile_attribution_with_nav(
+    nav: pd.Series,
+    benchmark_nav: pd.Series,
+    *,
+    total_fees: float = 0.0,
+    gross_pnl: float | None = None,
+    daily_records: list[dict[str, Any]] | None = None,
+    tolerance: float = 1e-6,
+    raise_on_mismatch: bool = False,
+) -> dict[str, Any]:
+    """Reconcile portfolio attribution strictly against P05 account NAV dates."""
+    if len(nav) < 2:
+        raise ValueError("Need at least 2 account NAV dates to reconcile attribution")
+    if nav.index.has_duplicates:
+        raise ValueError("Duplicate dates in account nav series")
+    p_all = nav.astype(float)
+    if p_all.isna().any() or not np.all(np.isfinite(p_all.to_numpy())):
+        raise ValueError("Missing or non-finite values in account nav series")
+    if benchmark_nav.index.has_duplicates:
+        raise ValueError("Duplicate dates in benchmark_nav series")
+    b_all = benchmark_nav.astype(float)
+    if b_all.isna().any() or not np.all(np.isfinite(b_all.to_numpy())):
+        raise ValueError("Missing or non-finite values in benchmark_nav series")
+    common = p_all.index.intersection(b_all.index)
+    if len(common) < 2:
+        raise ValueError("Need at least 2 common dates to reconcile attribution")
+    b_common = b_all.loc[common]
+
+    actual_net_pnl = float(p_all.iloc[-1] - p_all.iloc[0])
+    net_ret = float(p_all.loc[common].iloc[-1] / p_all.loc[common].iloc[0] - 1.0)
+    bench_ret = float(b_common.iloc[-1] / b_common.iloc[0] - 1.0)
+    active_ret = net_ret - bench_ret
+
+    if daily_records is not None:
+        rec_by_date: dict[Any, dict[str, Any]] = {}
+        for r in daily_records:
+            d_key = r["date"]
+            if d_key in rec_by_date:
+                raise ValueError(f"Duplicate daily record for date {d_key!r}")
+            rec_by_date[d_key] = r
+        indep_total = 0.0
+        total_rec_fees = 0.0
+        max_daily_err = 0.0
+        for idx in range(1, len(p_all)):
+            d = p_all.index[idx]
+            if d not in rec_by_date:
+                raise ValueError(f"Missing daily record for account date {d!r}")
+            rec = rec_by_date[d]
+            comps = [
+                float(rec.get("holdings_pnl", 0.0)),
+                float(rec.get("trade_pnl", 0.0)),
+                float(rec.get("fees", 0.0)),
+                float(rec.get("ca_cash", 0.0)),
+            ]
+            if not all(np.isfinite(c) for c in comps):
+                raise ValueError(f"Non-finite PnL component on date {d!r}: {comps}")
+            holdings_pnl, trade_pnl, fees, ca_cash = comps
+            day_nav_diff = float(p_all.iloc[idx] - p_all.iloc[idx - 1])
+            day_indep = holdings_pnl + trade_pnl - fees + ca_cash
+            indep_total += day_indep
+            total_rec_fees += fees
+            max_daily_err = max(max_daily_err, abs(day_nav_diff - day_indep))
+        reconciliation_error = max(abs(actual_net_pnl - indep_total), max_daily_err)
+        gross_ret = float((p_all.iloc[-1] + total_rec_fees) / p_all.iloc[0] - 1.0)
+        verified = bool(
+            np.isfinite(reconciliation_error) and reconciliation_error <= tolerance
+        )
+    elif gross_pnl is not None:
+        if not np.isfinite(float(gross_pnl)) or not np.isfinite(float(total_fees)):
+            raise ValueError("Non-finite gross_pnl or total_fees")
+        indep_net = float(gross_pnl) - float(total_fees)
+        reconciliation_error = abs(actual_net_pnl - indep_net)
+        gross_ret = float((p_all.iloc[0] + float(gross_pnl)) / p_all.iloc[0] - 1.0)
+        verified = bool(
+            np.isfinite(reconciliation_error) and reconciliation_error <= tolerance
+        )
+    else:
+        if raise_on_mismatch:
+            raise ValueError(
+                "Cannot reconcile NAV attribution without independent daily_records or gross_pnl"
+            )
+        reconciliation_error = float("nan")
+        gross_ret = float((p_all.iloc[-1] + float(total_fees)) / p_all.iloc[0] - 1.0)
+        verified = False
+
+    if raise_on_mismatch and not verified:
+        raise ValueError(
+            f"NAV attribution reconciliation mismatch: error={reconciliation_error:.6g} > tol={tolerance:.6g}"
+        )
+
+    return {
+        "net_cumulative_return": net_ret,
+        "gross_cumulative_return": gross_ret,
+        "benchmark_cumulative_return": bench_ret,
+        "active_cumulative_return": active_ret,
+        "reconciliation_error": float(reconciliation_error),
+        "verified": verified,
+    }

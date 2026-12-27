@@ -1686,6 +1686,7 @@ TABLE_TO_DQC_GROUP: dict[str, str] = _AliasedDict(
         "cn_stock_tick": "tabular",
         "cn_stock_tick_l2": "tabular",
         "cn_stock_orderflow_events": "tabular",
+        "cn_stock_orderflow_trades": "tabular",
         "cn_stock_orderflow_snapshots": "tabular",
         # 独立 ETF 域 (5)
         "cn_etf_basic": "tabular",

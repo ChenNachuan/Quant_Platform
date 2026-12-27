@@ -155,10 +155,26 @@ class DQCIssue:
         )
 
 
-def _read_existing_issue_ids(path: Path) -> set[str]:
+def _business_key_from_dict(obj: dict[str, Any]) -> tuple[str, str, str, str]:
+    params = obj.get("action_params") or {}
+    extra = str(params.get("extra_key", "")) if isinstance(params, dict) else ""
+    asset_raw = str(obj.get("asset_type", ""))
+    try:
+        canonical = resolve_table_name(asset_raw) if asset_raw else ""
+    except KeyError:
+        canonical = asset_raw
+    return (
+        _date_str(str(obj.get("trade_date", ""))) if obj.get("trade_date") else "",
+        canonical,
+        str(obj.get("rule_id", "")),
+        extra,
+    )
+
+
+def _read_existing_issue_keys(path: Path) -> dict[str, tuple[str, str, str, str]]:
     if not path.is_file():
-        return set()
-    ids: set[str] = set()
+        return {}
+    keys: dict[str, tuple[str, str, str, str]] = {}
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
             raw = line.strip()
@@ -169,32 +185,253 @@ def _read_existing_issue_ids(path: Path) -> set[str]:
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict) and "issue_id" in obj:
-                ids.add(str(obj["issue_id"]))
-    return ids
+                keys[str(obj["issue_id"])] = _business_key_from_dict(obj)
+    return keys
 
 
 def save_issues(
     issues: Sequence[DQCIssue],
     data_root: str | os.PathLike[str] = str(DATA_ROOT),
 ) -> Path:
-    """在文件锁保护下按 ``issue_id`` 去重并追加写入 ``dqc/issues.jsonl``。"""
+    """在文件锁保护下按 ``issue_id`` 去重并追加写入 ``dqc/issues.jsonl``（检测短哈希冲突）。"""
     target = issues_path(data_root)
     if not issues:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(target):
-        existing_ids = _read_existing_issue_ids(target)
+        existing_keys = _read_existing_issue_keys(target)
         to_write: list[DQCIssue] = []
         for issue in issues:
-            if issue.issue_id in existing_ids:
+            bkey = _business_key_from_dict(issue.to_dict())
+            if issue.issue_id in existing_keys:
+                if existing_keys[issue.issue_id] != bkey:
+                    raise ValueError(
+                        f"Issue ID short-hash conflict for {issue.issue_id!r}: "
+                        f"existing={existing_keys[issue.issue_id]} vs incoming={bkey}"
+                    )
                 continue
-            existing_ids.add(issue.issue_id)
+            existing_keys[issue.issue_id] = bkey
             to_write.append(issue)
         if to_write:
             with target.open("a", encoding="utf-8") as fh:
                 for issue in to_write:
                     fh.write(json.dumps(issue.to_dict(), ensure_ascii=False) + "\n")
     return target
+
+
+_TERMINAL_STATUSES = frozenset(
+    {"resolved", "auto_resolved", "manually_resolved", "wontfix", "exempted", "closed"}
+)
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_utc_ts(val: Any) -> datetime | None:
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            from datetime import timezone
+
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (TypeError, ValueError):
+        return None
+
+
+def _update_is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool | None:
+    """Compare updates by revision -> seq -> updated_at (Harness-compatible)."""
+    for field_name in ("revision", "seq"):
+        a = _opt_int(candidate.get(field_name))
+        b = _opt_int(current.get(field_name))
+        if a is not None and b is not None:
+            if a != b:
+                return a > b
+            continue
+        if a is not None and b is None:
+            return True
+        if a is None and b is not None:
+            return False
+
+    ts_a = _parse_utc_ts(candidate.get("updated_at"))
+    ts_b = _parse_utc_ts(current.get("updated_at"))
+    if ts_a is not None and ts_b is not None:
+        if ts_a != ts_b:
+            return ts_a > ts_b
+        return False
+    return None
+
+
+def _exemption_approved(upd: dict[str, Any]) -> bool:
+    detail = upd.get("detail")
+    params = (
+        upd.get("action_params")
+        or (detail.get("action_params") if isinstance(detail, dict) else None)
+        or {}
+    )
+    if not isinstance(params, dict):
+        return False
+    expires = params.get("expires_at")
+    try:
+        valid_date = date.fromisoformat(str(expires)) >= date.today()
+    except (TypeError, ValueError):
+        valid_date = False
+    return bool(params.get("approver") and params.get("scope") and valid_date)
+
+
+def _apply_updates_by_revision(
+    by_id: dict[str, dict[str, Any]],
+    updates: Sequence[dict[str, Any]],
+) -> None:
+    latest_upd: dict[str, dict[str, Any]] = {}
+    for upd in updates:
+        if not isinstance(upd, dict) or "issue_id" not in upd:
+            continue
+        iid = str(upd["issue_id"])
+        if iid not in by_id:
+            continue
+        prev = latest_upd.get(iid)
+        cur_status = str((prev or by_id[iid]).get("status", "open"))
+        cand_status = str(upd.get("status", cur_status))
+        if prev is not None:
+            newer = _update_is_newer(upd, prev)
+            if newer is False:
+                continue
+            if cur_status in _TERMINAL_STATUSES and cand_status == "open":
+                if not bool(upd.get("reopen", False)) or newer is not True:
+                    continue
+        elif cur_status in _TERMINAL_STATUSES and cand_status == "open":
+            if not bool(upd.get("reopen", False)):
+                continue
+
+        if cand_status == "exempted" and not _exemption_approved(upd):
+            cand_status = "open"
+            upd = dict(upd)
+            upd["status"] = "open"
+
+        latest_upd[iid] = upd
+        for key in (
+            "status",
+            "resolved_at",
+            "resolution",
+            "suggested_action",
+            "action_params",
+        ):
+            if key in upd:
+                by_id[iid][key] = upd[key]
+
+
+def merge_by_issue_id_and_revision(
+    issues: Sequence[DQCIssue],
+    updates: Sequence[dict[str, Any]],
+) -> list[DQCIssue]:
+    """按 ``issue_id`` 与单调 ``revision`` 合并更新，忽略乱序旧版本。"""
+    by_id: dict[str, dict[str, Any]] = {
+        issue.issue_id: issue.to_dict() for issue in issues
+    }
+    _apply_updates_by_revision(by_id, updates)
+    return [DQCIssue.from_dict(payload) for payload in by_id.values()]
+
+
+def recheck_exact_asset_date_rule(
+    issue: DQCIssue,
+    *,
+    recheck_trade_date: str | date,
+    recheck_asset_type: str,
+    recheck_rule_id: str,
+    retry_completed: bool,
+    recheck_passed: bool,
+) -> dict[str, Any]:
+    """仅当重拉完成且精确匹配 ``(trade_date, table, rule_id)`` 复检通过时才允许结案。"""
+    if not retry_completed:
+        return {
+            "can_close": False,
+            "status": issue.status,
+            "reason": "retry_incomplete",
+        }
+    try:
+        issue_table = resolve_table_name(issue.asset_type)
+    except KeyError:
+        issue_table = issue.asset_type
+    try:
+        rec_table = resolve_table_name(recheck_asset_type)
+    except KeyError:
+        rec_table = recheck_asset_type
+    if (
+        _date_str(recheck_trade_date) != _date_str(issue.trade_date)
+        or rec_table != issue_table
+        or str(recheck_rule_id) != str(issue.rule_id)
+    ):
+        return {"can_close": False, "status": issue.status, "reason": "scope_mismatch"}
+    if not recheck_passed:
+        return {
+            "can_close": False,
+            "status": issue.status,
+            "recommended_status": issue.status,
+            "reason": "recheck_failed",
+        }
+    return {
+        "can_close": True,
+        "status": "resolved",
+        "recommended_status": "auto_resolved",
+        "reason": "recheck_passed",
+    }
+
+
+def evaluate_and_persist_recheck(
+    data_root: str | os.PathLike[str],
+    issue: DQCIssue,
+    eval_result: BatchEvaluation,
+    *,
+    recheck_trade_date: str | date,
+    recheck_asset_type: str,
+    retry_completed: bool = True,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Run exact recheck and append Platform-owned evidence (never writes issue_updates.jsonl)."""
+    all_results = list(eval_result.hard_results) + list(eval_result.soft_results)
+    matched = [r for r in all_results if r.rule_id == issue.rule_id]
+    recheck_passed = bool(
+        matched
+        and all(r.action_taken == "pass" and r.failing_count == 0 for r in matched)
+    )
+    verdict = recheck_exact_asset_date_rule(
+        issue,
+        recheck_trade_date=recheck_trade_date,
+        recheck_asset_type=recheck_asset_type,
+        recheck_rule_id=issue.rule_id,
+        retry_completed=retry_completed,
+        recheck_passed=recheck_passed,
+    )
+    evidence_file = Path(data_root) / "dqc" / "recheck_evidence.jsonl"
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    ts = updated_at or _now_iso()
+    evidence = {
+        "issue_id": issue.issue_id,
+        "trade_date": _date_str(recheck_trade_date),
+        "asset_type": str(recheck_asset_type),
+        "rule_id": str(issue.rule_id),
+        "retry_completed": bool(retry_completed),
+        "recheck_passed": bool(recheck_passed),
+        "can_close": bool(verdict["can_close"]),
+        "recommended_status": str(verdict.get("recommended_status", issue.status)),
+        "reason": str(verdict["reason"]),
+        "checked_at": ts,
+    }
+    with FileLock(evidence_file):
+        with evidence_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(evidence, ensure_ascii=False) + "\n")
+    verdict["evidence_path"] = str(evidence_file)
+    verdict["checked_at"] = ts
+    return verdict
 
 
 def load_issues(
@@ -220,26 +457,16 @@ def load_issues(
     if merge_updates:
         updates_file = issue_updates_path(data_root)
         if updates_file.is_file():
+            updates: list[dict[str, Any]] = []
             with updates_file.open("r", encoding="utf-8") as fh:
                 for line in fh:
                     raw = line.strip()
                     if not raw:
                         continue
                     upd = json.loads(raw)
-                    if not isinstance(upd, dict) or "issue_id" not in upd:
-                        continue
-                    iid = str(upd["issue_id"])
-                    if iid not in by_id:
-                        continue
-                    for key in (
-                        "status",
-                        "resolved_at",
-                        "resolution",
-                        "suggested_action",
-                        "action_params",
-                    ):
-                        if key in upd:
-                            by_id[iid][key] = upd[key]
+                    if isinstance(upd, dict):
+                        updates.append(upd)
+            _apply_updates_by_revision(by_id, updates)
 
     result = [DQCIssue.from_dict(payload) for payload in by_id.values()]
     if status is not None:
